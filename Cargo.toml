@@ -8,7 +8,7 @@ resolver = "2"
 [package]
 name = "mr-gpl-helper"
 description = "Helper programs for mr-moqui that carry GPL dependencies: a radio running Meshtastic over serial or TCP, and media through FFmpeg."
-version = "0.1.0"
+version = "0.1.0-rc2"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/moqui/mr-gpl-helper"
