@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "mr-gpl-helper"
-version = "0.1.0-rc2"
+version = "0.1.0"
 dependencies = [
  "argh",
  "bytes",
