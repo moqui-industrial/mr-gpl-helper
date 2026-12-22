@@ -37,5 +37,11 @@ allow = ["WTFPL"]
 crate = "libloading"
 allow = ["ISC"]
 
+# Crates come from crates.io and mr-moqui alone: a git source not listed here fails the check.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/moqui/mr-moqui"]
+
 [bans]
 multiple-versions = "allow"
