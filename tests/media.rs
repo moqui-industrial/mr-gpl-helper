@@ -1454,8 +1454,8 @@ fn the_program_answers_and_exits_by_its_codes() {
 }
 
 /// The program on Linux (plans/archive/Media.md D27 and §2.2 "Processes" in mr-moqui): held by Landlock to its root
-/// before it reads anything, and the hello's memory limit its address-space limit (`RLIMIT_AS`), as the kernel's view
-/// of the process shows. A web-video transcode, which needs far more than a probe, fails under a limit the probe fits:
+/// before it reads anything, a seccomp filter and no core dump, and the hello's memory limit its address-space limit
+/// (`RLIMIT_AS`), as the kernel's view of the process shows. A web-video transcode, which needs far more than a probe, fails under a limit the probe fits:
 /// the job ends in an error or the process ends, and the caller goes on.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1495,6 +1495,16 @@ fn on_linux_the_program_is_held_to_its_root_and_its_memory_limit() {
             .find(|line| line.starts_with("Max address space"))
             .unwrap()
             .to_string();
+        let core = limits
+            .lines()
+            .find(|line| line.starts_with("Max core file size"))
+            .unwrap();
+        assert_eq!(core.split_whitespace().nth(4), Some("0"), "{core}");
+        let status = fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+        assert!(
+            status.lines().any(|line| line.split_whitespace().eq(["Seccomp:", "2"])),
+            "{status}"
+        );
         let transcode = proto::Request::new(
             2,
             Command::Transcode(Transcode {
@@ -1523,7 +1533,9 @@ fn on_linux_the_program_is_held_to_its_root_and_its_memory_limit() {
     let dirs = Dirs::new();
     let (answer, limit, log) = run_with(&dirs, 4096);
     assert!(limit.contains(&(4096u64 * 1024 * 1024).to_string()), "{limit}");
-    assert!(log.contains("held to 1 root(s) by Landlock: fully enforced"), "{log}");
+    // fully on a kernel with every ABI it asks, partly on an older one
+    assert!(log.contains("held to 1 root(s) by Landlock: "), "{log}");
+    assert!(log.contains("no new socket (seccomp)"), "{log}");
     assert!(log.contains("memory limit 4096 MiB: set"), "{log}");
     assert!(matches!(answer, Some(FromHelper::Encoded(_))), "{answer:?}");
 

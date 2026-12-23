@@ -122,8 +122,11 @@ moqui-gpl-helper media -v
 - `--root <dir>`: a directory every job's directories must lie within (may be given more than once; mr-moqui passes
   its media directories). Landlock applies only with `--root`, on Linux: before it reads anything the helper holds
   itself to reading, writing, making, removing and renaming files under its roots (no executing, no devices, FIFOs,
-  sockets or links), reading `/proc/self`, and no TCP; a kernel without Landlock is a warning in its log. Without a
-  root, or on macOS, each job is held by the helper's path checks alone.
+  sockets or links), reading `/proc/self`, no TCP, and (Landlock's ABI 6 and 9) no Unix socket or signal outside
+  itself; a kernel without Landlock is a warning in its log. Without a root, or on macOS, each job is held by the
+  helper's path checks alone.
+- With or without a root it leaves no core dump, and on 64-bit Linux a seccomp filter refuses it any new socket; it
+  speaks on its standard input and output alone.
 - `-v`, `--verbose`: debug lines in the log, and FFmpeg's own errors.
 - Exit status: 0 when its standard input closed or mr-moqui said `shutdown`, 1 for bad arguments, 2 when mr-moqui's
   hello named no protocol version it speaks, 3 when its standard output closed.

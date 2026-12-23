@@ -133,7 +133,10 @@ fn run_media(args: MediaArgs) -> i32 {
     // SVT_LOG_FILE named. Set before any thread starts.
     std::env::set_var("SVT_LOG", "1");
     std::env::remove_var("SVT_LOG_FILE");
-    // Before anything is read: Landlock holds this thread and every thread started after it.
+    if let Err(err) = media::sandbox::no_core_dumps() {
+        mr_gpl_helper::warn!("core dumps are not turned off: {err}");
+    }
+    // Before anything is read: Landlock and the filter hold this thread and every thread started after it.
     if !roots.is_empty() {
         match media::sandbox::restrict(&roots) {
             Ok((true, how)) => mr_gpl_helper::info!("held to {} root(s) by Landlock: {how}", roots.len()),
@@ -142,6 +145,10 @@ fn run_media(args: MediaArgs) -> i32 {
         }
     } else if cfg!(target_os = "linux") {
         mr_gpl_helper::warn!("no --root given: jobs are held by the path checks alone, not by Landlock");
+    }
+    match media::sandbox::no_new_sockets() {
+        Ok(()) => mr_gpl_helper::info!("no new socket (seccomp)"),
+        Err(err) => mr_gpl_helper::warn!("new sockets are not refused (seccomp): {err}"),
     }
     media::init(args.verbose);
     let options = media::Options {
