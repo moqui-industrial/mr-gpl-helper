@@ -125,7 +125,8 @@ moqui-gpl-helper media -v
   sockets or links), reading `/proc/self`, no TCP, and (Landlock's ABI 6 and 9) no Unix socket or signal outside
   itself; a kernel without Landlock is a warning in its log. Without a root, or on macOS, each job is held by the
   helper's path checks alone.
-- With or without a root it leaves no core dump, and on 64-bit Linux a seccomp filter refuses it any new socket; it
+- With or without a root it writes no core file (where the system hands a crash to a program, Linux's `core_pattern`
+  with a `|`, that program decides what it keeps), and on 64-bit Linux a seccomp filter refuses it any new socket; it
   speaks on its standard input and output alone.
 - `-v`, `--verbose`: debug lines in the log, and FFmpeg's own errors.
 - Exit status: 0 when its standard input closed or mr-moqui said `shutdown`, 1 for bad arguments, 2 when mr-moqui's
