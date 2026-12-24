@@ -844,6 +844,14 @@ impl Session {
             return self.out.error(id, ErrorCode::UnknownNode, "not another node's address");
         }
         let public_key = self.radio.key_of(to);
+        // A text for a named key goes to that key or not at all: the radio may hold another for the node, or none.
+        if let Some(wanted) = &send.public_key {
+            if public_key.as_deref().and_then(radio::key_hex).as_ref() != Some(wanted) {
+                return self
+                    .out
+                    .error(id, ErrorCode::UnknownNode, "the node's key is another, or not known");
+            }
+        }
         let packet_id = self.next_packet_id();
         debug!(
             "send_direct {id}: packet {packet_id:#010x} to {}, {} bytes, PKC {}, ack {}",

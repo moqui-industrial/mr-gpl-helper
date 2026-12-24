@@ -84,7 +84,8 @@ moqui-gpl-helper meshtastic --tcp radio.local:4403 --ack-timeout 90 -v
 It connects, asks the radio for its configuration and node list, and then translates between the radio's client API
 and mr-moqui's helper protocol: the radio's identity (node number as `!xxxxxxxx`, names, public key), its nodes as
 contacts, its channels (index, name and role, never a key), text messages each way (direct, with PKC when the
-recipient's key is known, and on a channel), delivery outcomes from the mesh's acknowledgements, positions, device
+recipient's key is known, and on a channel; one that names a public key is sent to that key, or refused when the
+radio holds another or none for the node), delivery outcomes from the mesh's acknowledgements, positions, device
 metrics, and the radio's name and fixed position. A lost link is reported and reconnected with backoff. It exits
 when its standard input closes. The facts it rests on, and what is still to be checked on a radio, are in
 [docs/meshtastic-facts.md](docs/meshtastic-facts.md).

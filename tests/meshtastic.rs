@@ -211,6 +211,7 @@ fn direct(to: u32, text: &str, want_ack: bool) -> Command {
         to: format!("!{to:08x}"),
         text: text.to_string(),
         want_ack,
+        ..Default::default()
     })
 }
 
@@ -330,6 +331,28 @@ fn direct_message_out_with_pkc_and_ack() {
     assert!(!packet.pki_encrypted && packet.public_key.is_empty() && !packet.want_ack);
 }
 
+/// A text that names the node's own key is sent to that key.
+#[test]
+fn direct_message_to_a_named_key() {
+    let radio = FakeRadio::new(FakeConfig::standard());
+    let mut helper = Helper::ready(&radio);
+    let id = helper.send(Command::SendDirect(proto::SendDirect {
+        to: format!("!{ALICE:08x}"),
+        text: "for this key".to_string(),
+        want_ack: true,
+        public_key: Some(hex(&fake::test_key(0x30))),
+    }));
+    let took = accepted(helper.answer(id));
+    assert_eq!(helper.delivery(id).outcome, Outcome::Delivered);
+    let packet = radio
+        .packets()
+        .into_iter()
+        .find(|packet| Some(packet.id) == took.packet_id)
+        .unwrap();
+    assert!(packet.pki_encrypted);
+    assert_eq!(packet.public_key, fake::test_key(0x30));
+}
+
 #[test]
 fn delivery_outcomes() {
     let radio = FakeRadio::new(FakeConfig::standard());
@@ -447,6 +470,7 @@ fn refusals() {
             to: to.to_string(),
             text: "x".to_string(),
             want_ack: false,
+            ..Default::default()
         }));
         assert_eq!(error_code(helper.answer(id)), ErrorCode::UnknownNode, "{to}");
     }
