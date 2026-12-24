@@ -235,6 +235,8 @@ fn pkc_direct_message_carries_the_key() {
     assert_eq!(message.channel, None);
     assert_eq!(message.hops, Some(2));
     assert_eq!(message.received_at, Some(1_700_000_500));
+    // the packet's own id, the same each time it is heard; a packet carries no time of its sender's
+    assert_eq!((message.packet_id, message.sent_at), (Some(77), None));
     round_trip(&lines[0]);
 }
 
