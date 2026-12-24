@@ -128,9 +128,12 @@ moqui-gpl-helper media -v
 - With or without a root it writes no core file (where the system hands a crash to a program, Linux's `core_pattern`
   with a `|`, that program decides what it keeps), and on 64-bit Linux a seccomp filter refuses it any new socket; it
   speaks on its standard input and output alone.
+- `--require-sandbox`: no job without Landlock (a kernel that has only a part of what it asks counts as having it) and the
+  seccomp filter. Where one is missing, or no root is given, the hello is answered `refused` with the reason and the helper
+  ends, so on macOS and Windows it takes no job at all. mr-moqui passes it when its conf's `media@require-sandbox` is on.
 - `-v`, `--verbose`: debug lines in the log, and FFmpeg's own errors.
 - Exit status: 0 when its standard input closed or mr-moqui said `shutdown`, 1 for bad arguments, 2 when mr-moqui's
-  hello named no protocol version it speaks, 3 when its standard output closed.
+  hello named no protocol version it speaks, 3 when its standard output closed, 4 when `--require-sandbox` refused.
 
 It speaks mr-moqui's media helper protocol (mr-moqui's `docs/interfaces/Media-Helper.md`, types from `moqui-media`),
 one job at a time: a second while one runs is answered `busy`, and `cancel` stops a job between packets or inside a

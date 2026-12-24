@@ -12,7 +12,8 @@
  */
 
 //! The helper's limits on itself (plans/Media.md §2.2 "Processes", D27), each through a safe API and each logged, never
-//! fatal, where the system does not have it.
+//! fatal, where the system does not have it; with `--require-sandbox` the helper takes no job without Landlock and the
+//! filter against new sockets ([`super::Options::refuse`]).
 //!
 //! - **No core dump** ([`no_core_dumps`], every Unix): a crash does not write what a file held to disk.
 //! - **Landlock** (Linux, [`restrict`]): once, before the helper reads anything, the process is held to reading and
@@ -20,7 +21,7 @@
 //!   within), reading `/proc/self` (its own memory figure), no TCP, no abstract Unix socket and no signal outside
 //!   itself, and on a kernel with Landlock's ABI 9 no pathname Unix socket. Landlock only ever tightens and cannot be
 //!   lifted, so it is set once for the roots, not per job; each job is then held to its own directories by
-//!   [`super::files`]. On a kernel without Landlock the helper goes on with the path checks alone.
+//!   [`super::files`]. On a kernel without Landlock the path checks alone hold it.
 //! - **No new socket** ([`no_new_sockets`], Linux on x86_64, aarch64 and riscv64): a seccomp filter answers `socket` (and
 //!   `io_uring_setup`, whose operations a filter cannot see) with an error. It covers what Landlock before its ABI 9 does
 //!   not, a pathname Unix socket, and UDP. The helper reads files and speaks on its standard input and output alone,

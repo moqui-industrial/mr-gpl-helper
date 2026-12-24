@@ -66,6 +66,10 @@ struct MediaArgs {
     /// before it reads anything (may be given more than once)
     #[argh(option)]
     root: Vec<String>,
+    /// refuse every job when the kernel does not hold the helper to its roots (Landlock) or from new sockets (seccomp);
+    /// without this what is missing is a warning
+    #[argh(switch)]
+    require_sandbox: bool,
     /// log debug lines, and FFmpeg's own errors, on standard error too
     #[argh(switch, short = 'v')]
     verbose: bool,
@@ -136,23 +140,29 @@ fn run_media(args: MediaArgs) -> i32 {
     if let Err(err) = media::sandbox::no_core_dumps() {
         mr_gpl_helper::warn!("core dumps are not turned off: {err}");
     }
-    // Before anything is read: Landlock and the filter hold this thread and every thread started after it.
+    // Before anything is read: Landlock and the filter hold this thread and every thread started after it. What does not
+    // hold it is a warning, and with --require-sandbox the reason the server gets in place of a hello.
+    let mut missing = Vec::new();
     if !roots.is_empty() {
         match media::sandbox::restrict(&roots) {
             Ok((true, how)) => mr_gpl_helper::info!("held to {} root(s) by Landlock: {how}", roots.len()),
-            Ok((false, how)) => mr_gpl_helper::warn!("not held to its roots by Landlock: {how}"),
-            Err(err) => mr_gpl_helper::warn!("not held to its roots by Landlock: {err}"),
+            Ok((false, how)) => missing.push(format!("not held to its roots by Landlock: {how}")),
+            Err(err) => missing.push(format!("not held to its roots by Landlock: {err}")),
         }
-    } else if cfg!(target_os = "linux") {
-        mr_gpl_helper::warn!("no --root given: jobs are held by the path checks alone, not by Landlock");
+    } else if args.require_sandbox || cfg!(target_os = "linux") {
+        missing.push("no --root given: jobs are held by the path checks alone, not by Landlock".to_string());
     }
     match media::sandbox::no_new_sockets() {
         Ok(()) => mr_gpl_helper::info!("no new socket (seccomp)"),
-        Err(err) => mr_gpl_helper::warn!("new sockets are not refused (seccomp): {err}"),
+        Err(err) => missing.push(format!("new sockets are not refused (seccomp): {err}")),
+    }
+    for line in &missing {
+        mr_gpl_helper::warn!("{line}");
     }
     media::init(args.verbose);
     let options = media::Options {
         roots,
+        refuse: (args.require_sandbox && !missing.is_empty()).then(|| missing.join("; ")),
         ..media::Options::default()
     };
     let exit = media::run(options, Box::new(std::io::stdin()), Box::new(std::io::stdout()));

@@ -52,6 +52,9 @@ pub struct Options {
     /// Directories every job's directories must lie within; on Linux also what Landlock allows (applied by the
     /// program before [`run`], never by `run` itself). Empty: no root, the job's own directories alone.
     pub roots: Vec<PathBuf>,
+    /// Why the helper takes no job: the sandbox it was told to require (`--require-sandbox`) does not hold it. The hello
+    /// is answered with this, and the helper ends.
+    pub refuse: Option<String>,
     /// Set the hello's memory limit on this process (`setrlimit` on Linux). Off in tests, which run in the test
     /// process.
     pub apply_limits: bool,
@@ -68,6 +71,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             roots: Vec::new(),
+            refuse: None,
             apply_limits: true,
             progress_interval: Duration::from_millis(250),
             cancel_grace: Duration::from_secs(5),
@@ -85,6 +89,8 @@ pub enum Exit {
     Version,
     /// Standard output closed: mr-moqui is gone.
     OutputClosed,
+    /// The sandbox the helper was told to require does not hold it ([`Options::refuse`]).
+    Unconfined,
 }
 
 impl Exit {
@@ -93,6 +99,7 @@ impl Exit {
             Exit::Done => 0,
             Exit::Version => moqui_media::proto::EXIT_VERSION,
             Exit::OutputClosed => 3,
+            Exit::Unconfined => 4,
         }
     }
 }

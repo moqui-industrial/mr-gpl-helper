@@ -268,6 +268,15 @@ impl Session {
             cut(&hello.client, 40),
             cut(&hello.client_version, 40)
         );
+        if let Some(why) = &self.options.refuse {
+            error!("no job is taken without the sandbox (--require-sandbox): {why}");
+            self.error(
+                job,
+                ErrorCode::Refused,
+                &cut(&format!("the sandbox it must have does not hold it: {why}"), 300),
+            )?;
+            return Err(Exit::Unconfined);
+        }
         if let Some(mb) = hello.memory_limit_mb {
             if self.options.apply_limits {
                 match sandbox::set_memory_limit(mb) {

@@ -301,6 +301,29 @@ fn stream(info: &proto::MediaInfo, kind: proto::StreamKind) -> &proto::StreamInf
 
 // ---- Hello and the loop ----
 
+/// With `--require-sandbox` and a system that does not hold the helper, its hello is refused with the reason and it ends.
+#[test]
+fn a_helper_without_the_sandbox_it_must_have_takes_no_job() {
+    let mut helper = Helper::start_with(Options {
+        refuse: Some("no Landlock on this kernel".to_string()),
+        ..options()
+    });
+    let job = helper.send(Command::Hello(ClientHello::new("mr-moqui", "test")));
+    match helper.answer(job) {
+        FromHelper::Error(error) => {
+            assert_eq!(error.code, ErrorCode::Refused);
+            assert!(
+                error.message.contains("no Landlock on this kernel"),
+                "{}",
+                error.message
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(helper.join(), Exit::Unconfined);
+    assert_eq!(Exit::Unconfined.code(), 4);
+}
+
 #[test]
 fn hello_names_the_build() {
     let (mut helper, hello) = Helper::ready();
@@ -1451,11 +1474,25 @@ fn the_program_answers_and_exits_by_its_codes() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
+
+    // The sandbox required and no root to hold it to: its hello is refused, exit 4.
+    let mut child = Process::new(exe)
+        .args(["media", "--require-sandbox"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let hello = proto::Request::new(1, Command::Hello(ClientHello::new("mr-moqui", "test")))
+        .encode()
+        .unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "{hello}").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(4));
 }
 
 /// The program on Linux (plans/archive/Media.md D27 and §2.2 "Processes" in mr-moqui): held by Landlock to its root
 /// before it reads anything, a seccomp filter and no core dump, and the hello's memory limit its address-space limit
-/// (`RLIMIT_AS`), as the kernel's view of the process shows. A web-video transcode, which needs far more than a probe, fails under a limit the probe fits:
+/// (`RLIMIT_AS`), as the kernel's view of the process shows; so it works when told to require them. A web-video transcode, which needs far more than a probe, fails under a limit the probe fits:
 /// the job ends in an error or the process ends, and the caller goes on.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1463,7 +1500,7 @@ fn on_linux_the_program_is_held_to_its_root_and_its_memory_limit() {
     // (the answer to the transcode, or none when the process ended; its address-space limit line; its log)
     let run_with = |dirs: &Dirs, limit_mb: u64| -> (Option<FromHelper>, String, String) {
         let mut child = Process::new(env!("CARGO_BIN_EXE_moqui-gpl-helper"))
-            .args(["media", "--root", &s(&dirs.root)])
+            .args(["media", "--root", &s(&dirs.root), "--require-sandbox"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
