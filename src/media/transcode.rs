@@ -109,6 +109,12 @@ pub fn run(job: &mut Job, files: &JobFiles, request: &Transcode, context: &Conte
         )?),
         _ => None,
     };
+    // The caller's words for the file itself (protocol 2), such as the `comment` that says a model made it. They stand
+    // alone: nothing of the input's own metadata goes along. The container keeps the names it knows.
+    if !request.params.tags.is_empty() {
+        let tags: Vec<(String, String)> = request.params.tags.clone().into_iter().collect();
+        octx.set_metadata(dictionary(&tags));
+    }
     // The muxer's own options last, so no other names its protocols: it writes through the helper's handle and may
     // open nothing (a segmenting or playlist muxer is not among the admin's containers either).
     let mut muxer_options = spec.muxer_options.clone();

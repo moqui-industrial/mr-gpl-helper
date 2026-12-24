@@ -782,6 +782,21 @@ fn web_video_is_vp9_and_opus_in_webm() {
         ("vp9", Some(120), Some(160), None)
     );
     assert_eq!(stream(&info, proto::StreamKind::Audio).codec, "opus");
+    assert_eq!(info.tags.get("comment"), None);
+    // The caller's own tags are in the file, as a video a model made says so (mr-moqui's agent/Videos.js).
+    let comment = "Made by an AI model: walk, seed 9. trainedAlgorithmicMedia";
+    let params = TranscodeParams {
+        tags: [("comment".to_string(), comment.to_string())].into(),
+        ..TranscodeParams::default()
+    };
+    let made = helper.encoded(&dirs, "rotated.mp4", Preset::WebVideo, params, "tagged.webm");
+    let info = helper.probed(&dirs, &made.output);
+    assert_eq!(
+        info.tags.get("comment").map(String::as_str),
+        Some(comment),
+        "{:?}",
+        info.tags
+    );
     // MP4 is the H.264 build's.
     let params = TranscodeParams {
         web_format: Some(WebFormat::Mp4),
