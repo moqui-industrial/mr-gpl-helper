@@ -176,6 +176,7 @@ opts, key and the like), and a filter that is one plain chain of filters that ch
 SVT-AV1, dav1d and Opus, BSD, and LAME, LGPL): it encodes only royalty-free codecs. The `h264` feature is for the
 operator's build (`scripts/build-ffmpeg.sh --h264`), which adds x264 (GPL-2.0-or-later) and FFmpeg's AAC encoder, and
 makes that FFmpeg GPLv3. `system-ffmpeg` builds against the system's shared FFmpeg libraries instead (a packager's
-option); the helper's demuxer, decoder and protocol lists hold it to what it means to read. ffmpeg-next and
+option), FFmpeg 8.0 or later, whose updates are then the system's to bring; the helper's demuxer, decoder and protocol
+lists hold it to what it means to read. ffmpeg-next and
 ffmpeg-sys-next are WTFPL, a named exception in `deny.toml`. A shipped helper carries the source offer for this
 repository and the pinned tarballs of FFmpeg and each library built into it.
