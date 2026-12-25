@@ -277,11 +277,15 @@ impl Session {
             )?;
             return Err(Exit::Unconfined);
         }
+        let mut missing = self.options.missing.clone();
         if let Some(mb) = hello.memory_limit_mb {
             if self.options.apply_limits {
                 match sandbox::set_memory_limit(mb) {
                     Ok(how) => info!("memory limit {mb} MiB: {how}"),
-                    Err(err) => warn!("memory limit {mb} MiB not set: {err}"),
+                    Err(err) => {
+                        warn!("memory limit {mb} MiB not set: {err}");
+                        missing.push(format!("the memory limit is not set: {err}"));
+                    }
                 }
             }
         }
@@ -331,6 +335,12 @@ impl Session {
             encoders,
             hwaccels,
             presets,
+            missing: missing
+                .iter()
+                .map(|what| clean(what, proto::MAX_MISSING_TEXT))
+                .filter(|what| !what.is_empty())
+                .take(proto::MAX_MISSING)
+                .collect(),
         }))
     }
 

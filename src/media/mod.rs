@@ -17,9 +17,9 @@
 //!
 //! - **Files.** A job names absolute paths inside the directories it declares. The helper checks each file itself
 //!   ([`files`]: the real path, links resolved, inside the job's directories) and opens it itself; FFmpeg reads and
-//!   writes only through the helper's own handles (custom I/O; an output at most the job's `max_output_bytes`), with no protocol it may open and only the demuxers
-//!   and decoders listed in [`av`], so a playlist inside a file cannot make it open anything else. Outputs are written
-//!   to a temporary name in the work directory and renamed when complete; a failed or cancelled job leaves none.
+//!   writes only through the helper's own handles (custom I/O; an output at most the job's `max_output_bytes`), with no
+//!   protocol it may open and only the demuxers and decoders listed in [`av`], so a playlist inside a file cannot make
+//!   it open anything else. Outputs are written to a temporary name in the work directory and renamed when complete; a failed or cancelled job leaves none.
 //! - **Limits.** On Linux the process holds itself with Landlock to the roots it is started with (`--root`, before
 //!   it reads anything) and sets the hello's memory limit as its address-space limit; on macOS the server watches its
 //!   resident memory ([`sandbox`]).
@@ -55,6 +55,8 @@ pub struct Options {
     /// Why the helper takes no job: the sandbox it was told to require (`--require-sandbox`) does not hold it. The hello
     /// is answered with this, and the helper ends.
     pub refuse: Option<String>,
+    /// What of the helper's limits on itself does not hold on this system: the hello tells the server.
+    pub missing: Vec<String>,
     /// Set the hello's memory limit on this process (`setrlimit` on Linux). Off in tests, which run in the test
     /// process.
     pub apply_limits: bool,
@@ -72,6 +74,7 @@ impl Default for Options {
         Options {
             roots: Vec::new(),
             refuse: None,
+            missing: Vec::new(),
             apply_limits: true,
             progress_interval: Duration::from_millis(250),
             cancel_grace: Duration::from_secs(5),

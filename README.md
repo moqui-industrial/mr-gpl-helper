@@ -142,7 +142,8 @@ It speaks mr-moqui's media helper protocol (mr-moqui's `docs/interfaces/Media-He
 one job at a time: a second while one runs is answered `busy`, and `cancel` stops a job between packets or inside a
 read. The hello sets the memory limit (`setrlimit` on Linux; on macOS the server watches the helper's memory) and is
 answered with the FFmpeg version, the decoders and encoders of the build, the hardware encoders it found working of
-those allowed, and the presets it makes.
+those allowed, the presets it makes, and what of its limits on itself does not hold on this system (`missing`: Landlock, the
+seccomp filter, core dumps, the memory limit).
 
 - `probe`: container, duration, bit rate; each stream's codec, size, rotation (from the display matrix), frame rate,
   sample rate, channels, bit rate, duration and language; tags, chapters, and whether there is cover art.

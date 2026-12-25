@@ -325,6 +325,19 @@ fn a_helper_without_the_sandbox_it_must_have_takes_no_job() {
     assert_eq!(Exit::Unconfined.code(), 4);
 }
 
+/// What of its limits on itself does not hold is in the hello, each cut to the line's length.
+#[test]
+fn hello_tells_what_does_not_hold_the_helper() {
+    let mut helper = Helper::start_with(Options {
+        missing: vec!["no Landlock on this kernel".to_string(), "x".repeat(1000)],
+        ..options()
+    });
+    let hello = helper.hello(ClientHello::new("mr-moqui", "test"));
+    assert_eq!(hello.missing[0], "no Landlock on this kernel");
+    assert!(hello.missing.len() == 2 && hello.missing[1].len() <= proto::MAX_MISSING_TEXT);
+    helper.close();
+}
+
 #[test]
 fn hello_names_the_build() {
     let (mut helper, hello) = Helper::ready();

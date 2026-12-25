@@ -77,13 +77,14 @@ struct MediaArgs {
 
 fn main() {
     let args: Args = argh::from_env();
-    for line in mr_gpl_helper::process::close_memory() {
+    let open = mr_gpl_helper::process::close_memory();
+    for line in &open {
         mr_gpl_helper::warn!("{line}");
     }
     let code = match args.command {
         Command::Meshtastic(args) => run_meshtastic(args),
         #[cfg(feature = "ffmpeg")]
-        Command::Media(args) => run_media(args),
+        Command::Media(args) => run_media(args, open),
     };
     // The radio's reader thread may still be blocked in a read; the process ends here regardless.
     std::process::exit(code);
@@ -123,7 +124,7 @@ fn run_meshtastic(args: MeshtasticArgs) -> i32 {
 }
 
 #[cfg(feature = "ffmpeg")]
-fn run_media(args: MediaArgs) -> i32 {
+fn run_media(args: MediaArgs, open: Vec<String>) -> i32 {
     use mr_gpl_helper::media;
     mr_gpl_helper::log::set_verbose(args.verbose);
     let mut roots = Vec::new();
@@ -163,6 +164,7 @@ fn run_media(args: MediaArgs) -> i32 {
     let options = media::Options {
         roots,
         refuse: (args.require_sandbox && !missing.is_empty()).then(|| missing.join("; ")),
+        missing: missing.into_iter().chain(open).collect(),
         ..media::Options::default()
     };
     let exit = media::run(options, Box::new(std::io::stdin()), Box::new(std::io::stdout()));
