@@ -44,6 +44,7 @@ impl Temp {
             inputs: vec![self.s("in")],
             work: self.s("work"),
             max_input_bytes: None,
+            max_output_bytes: None,
         }
     }
 
@@ -77,6 +78,7 @@ fn directories_must_exist_and_lie_within_the_roots() {
         inputs: vec![temp.s("nowhere")],
         work: temp.s("work"),
         max_input_bytes: None,
+        max_output_bytes: None,
     };
     assert!(matches!(JobFiles::resolve(&missing, &[]), Err(JobError::Refused(_))));
 }
@@ -188,4 +190,32 @@ fn an_input_over_the_jobs_limit_is_bad_input() {
         files.open_input(&temp.s("in/a.bin"), no_cancel()),
         Err(JobError::BadInput(_))
     ));
+}
+
+/// An output takes the job's most bytes and none past them, wherever in the file the write is; the job then says so,
+/// whatever became of the refused write, and leaves no file.
+#[test]
+fn an_output_over_the_jobs_limit_is_not_written() {
+    use std::io::{Seek, SeekFrom, Write};
+    let temp = Temp::new();
+    let mut dirs = temp.dirs();
+    dirs.max_output_bytes = Some(10);
+    let files = JobFiles::resolve(&dirs, &[]).unwrap();
+    let mut output = files.create_output(&temp.s("work/a.bin"), 1).unwrap();
+    let mut writer = output.take_file().unwrap();
+    writer.write_all(b"0123456789").unwrap();
+    writer.seek(SeekFrom::Start(2)).unwrap();
+    writer.write_all(b"xx").unwrap();
+    drop(writer);
+    assert_eq!(files.held(output.commit()).unwrap(), 10);
+
+    let mut output = files.create_output(&temp.s("work/b.bin"), 1).unwrap();
+    assert!(output.write_all(b"01234567890").is_err());
+    assert!(matches!(files.held(Ok(())), Err(JobError::Unsupported(_))));
+    assert!(matches!(
+        files.held::<()>(Err(JobError::Cancelled)),
+        Err(JobError::Cancelled)
+    ));
+    drop(output);
+    assert_eq!(fs::read_dir(temp.0.join("work")).unwrap().count(), 1);
 }

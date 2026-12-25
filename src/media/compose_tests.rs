@@ -34,6 +34,7 @@ fn request(periods: Vec<Period>) -> Compose {
             inputs: vec![],
             work: "/w".to_string(),
             max_input_bytes: None,
+            max_output_bytes: None,
         },
         periods,
         audio: None,

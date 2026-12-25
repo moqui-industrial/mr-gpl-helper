@@ -91,6 +91,7 @@ impl Dirs {
             inputs: vec![s(&self.input)],
             work: s(&self.work),
             max_input_bytes: None,
+            max_output_bytes: None,
         }
     }
 
@@ -1781,6 +1782,41 @@ fn an_input_over_the_jobs_limit_is_bad_input() {
         match helper.answer(job) {
             FromHelper::Probed(_) => assert!(ok),
             FromHelper::Error(error) => assert!(!ok && error.code == ErrorCode::BadInput, "{error:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    helper.close();
+}
+
+/// A transcode whose output would pass the job's most is `unsupported` and leaves nothing; the helper takes the next job.
+#[test]
+fn an_output_over_the_jobs_limit_ends_the_job() {
+    let dirs = Dirs::new();
+    let (mut helper, _) = Helper::ready();
+    let made = helper.encoded(
+        &dirs,
+        "clip.webm",
+        Preset::WebVideo,
+        TranscodeParams::default(),
+        "whole.webm",
+    );
+    for (most, ok) in [(made.bytes / 2, false), (made.bytes * 2, true)] {
+        let job = helper.send(Command::Transcode(Transcode {
+            dirs: JobDirs {
+                max_output_bytes: Some(most),
+                ..dirs.job()
+            },
+            input: dirs.input("clip.webm"),
+            preset: Preset::WebVideo,
+            params: TranscodeParams::default(),
+            output: dirs.output("held.webm"),
+        }));
+        match helper.answer(job) {
+            FromHelper::Encoded(_) => assert!(ok),
+            FromHelper::Error(error) => {
+                assert!(!ok && error.code == ErrorCode::Unsupported, "{error:?}");
+                assert_eq!(dirs.work_files(), ["whole.webm"]);
+            }
             other => panic!("{other:?}"),
         }
     }

@@ -17,7 +17,7 @@
 //!
 //! - **Files.** A job names absolute paths inside the directories it declares. The helper checks each file itself
 //!   ([`files`]: the real path, links resolved, inside the job's directories) and opens it itself; FFmpeg reads and
-//!   writes only through the helper's own handles (custom I/O), with no protocol it may open and only the demuxers
+//!   writes only through the helper's own handles (custom I/O; an output at most the job's `max_output_bytes`), with no protocol it may open and only the demuxers
 //!   and decoders listed in [`av`], so a playlist inside a file cannot make it open anything else. Outputs are written
 //!   to a temporary name in the work directory and renamed when complete; a failed or cancelled job leaves none.
 //! - **Limits.** On Linux the process holds itself with Landlock to the roots it is started with (`--root`, before

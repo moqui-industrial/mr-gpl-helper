@@ -149,7 +149,8 @@ those allowed, and the presets it makes.
 - `thumbnail`: a JPEG or PNG of the frame at a time, or of the best of the first milliseconds (the keyframes and six frames
   across the window, scored by the variance of their brightness), turned upright and fitted into the box. WebP is
   answered `not_available`: the build has no WebP encoder.
-- An input over its job's `max_input_bytes` is `bad_input` before FFmpeg reads it; decoders and encoders use the
+- An input over its job's `max_input_bytes` is `bad_input` before FFmpeg reads it; an output is written to at most the job's
+  `max_output_bytes`, and the job is then `unsupported` and leaves no file; decoders and encoders use the
   hello's `threads` (at most 16; 4 at most when it says none).
 - `transcode` by preset: `web-video` (WebM, VP9 and Opus; MP4, H.264 and AAC with `web_format` `mp4` in the
   `h264` build), `web-audio` (MP3; M4A with `mp4`), `voice-ogg` (Ogg Opus, mono, loudness made even), `phone-wav`

@@ -22,7 +22,8 @@
 //!   over the job's `max_input_bytes` is bad input, refused before FFmpeg reads a byte;
 //! - an output's directory is resolved and must be the work directory or inside it; the file is written under a
 //!   temporary name made with `create_new` (never through an existing file or link) and renamed when complete
-//!   ([`OutputFile`]); dropped before that, the temporary file is removed.
+//!   ([`OutputFile`]); dropped before that, the temporary file is removed. Every write goes through an [`OutputWriter`],
+//!   which writes no byte past the job's `max_output_bytes`; the job is then `unsupported` ([`JobFiles::held`]).
 //!
 //! Nothing here logs or answers a path: errors name the rule broken.
 
@@ -42,6 +43,8 @@ pub struct JobFiles {
     inputs: Vec<PathBuf>,
     work: PathBuf,
     declared: JobDirs,
+    /// An output of the job was to go past its most bytes.
+    over: Arc<AtomicBool>,
 }
 
 fn refused(rule: &str) -> JobError {
@@ -88,6 +91,7 @@ impl JobFiles {
             inputs,
             work,
             declared: dirs.clone(),
+            over: Arc::default(),
         })
     }
 
@@ -165,7 +169,23 @@ impl JobFiles {
     /// An output's temporary file, created new.
     pub fn create_output(&self, path: &str, job: u64) -> JobResult<OutputFile> {
         let real = self.output_path(path)?;
-        OutputFile::create(real, job)
+        let limit = OutputLimit {
+            most: self.declared.max_output_bytes,
+            over: Arc::clone(&self.over),
+        };
+        OutputFile::create(real, job, limit)
+    }
+
+    /// A job's `result`, or that its output is over the most, whatever FFmpeg made of the write that was refused.
+    pub fn held<T>(&self, result: JobResult<T>) -> JobResult<T> {
+        match (result, self.declared.max_output_bytes) {
+            (Err(JobError::Cancelled), _) => Err(JobError::Cancelled),
+            (_, Some(most)) if self.over.load(Ordering::Relaxed) => Err(JobError::Unsupported(format!(
+                "what is made of the file is over {} MiB, the most for a file of its size",
+                most / (1024 * 1024)
+            ))),
+            (result, _) => result,
+        }
     }
 }
 
@@ -233,17 +253,57 @@ impl Seek for InputFile {
     }
 }
 
+/// The most bytes of a job's output, and where it is noted that one was to go past them.
+struct OutputLimit {
+    most: Option<u64>,
+    over: Arc<AtomicBool>,
+}
+
+/// An output as it is written: a write past the job's most bytes is an error, and nothing of it is written.
+pub struct OutputWriter {
+    file: File,
+    pos: u64,
+    limit: OutputLimit,
+}
+
+impl Write for OutputWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self
+            .limit
+            .most
+            .is_some_and(|most| self.pos.saturating_add(buf.len() as u64) > most)
+        {
+            self.limit.over.store(true, Ordering::Relaxed);
+            return Err(io::Error::other("over the job's most bytes"));
+        }
+        let written = self.file.write(buf)?;
+        self.pos += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for OutputWriter {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.pos = self.file.seek(pos)?;
+        Ok(self.pos)
+    }
+}
+
 /// An output being written: a temporary file beside where it goes, renamed there by [`OutputFile::commit`], removed
 /// when dropped before.
 pub struct OutputFile {
     path: PathBuf,
     temp: PathBuf,
-    file: Option<File>,
+    file: Option<OutputWriter>,
     done: bool,
 }
 
 impl OutputFile {
-    fn create(path: PathBuf, job: u64) -> JobResult<OutputFile> {
+    fn create(path: PathBuf, job: u64, limit: OutputLimit) -> JobResult<OutputFile> {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -262,13 +322,13 @@ impl OutputFile {
         Ok(OutputFile {
             path,
             temp,
-            file: Some(file),
+            file: Some(OutputWriter { file, pos: 0, limit }),
             done: false,
         })
     }
 
     /// The file to write, for a writer that takes it whole (FFmpeg's muxer); none after it was taken.
-    pub fn take_file(&mut self) -> Option<File> {
+    pub fn take_file(&mut self) -> Option<OutputWriter> {
         self.file.take()
     }
 
@@ -284,8 +344,10 @@ impl OutputFile {
 
     /// The finished file renamed into place; its size.
     pub fn commit(mut self) -> JobResult<u64> {
-        if let Some(file) = self.file.take() {
-            file.sync_all()
+        if let Some(writer) = self.file.take() {
+            writer
+                .file
+                .sync_all()
                 .map_err(|err| JobError::Internal(format!("an output was not written: {}", err.kind())))?;
         }
         let bytes = fs::metadata(&self.temp)

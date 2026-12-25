@@ -460,13 +460,18 @@ fn execute(job: &mut Job, command: &Command, roots: &[std::path::PathBuf], conte
         .dirs()
         .ok_or_else(|| JobError::Internal("a command with no directories is not a job".to_string()))?;
     let files = JobFiles::resolve(dirs, roots)?;
+    let answered = answer(job, command, &files, context);
+    files.held(answered)
+}
+
+fn answer(job: &mut Job, command: &Command, files: &JobFiles, context: &Context) -> JobResult<FromHelper> {
     Ok(match command {
-        Command::Probe(request) => FromHelper::Probed(probe::run(job, &files, request)?),
-        Command::Thumbnail(request) => FromHelper::Thumbnailed(picture::thumbnail(job, &files, request)?),
-        Command::Transcode(request) => FromHelper::Encoded(transcode::run(job, &files, request, context)?),
-        Command::Compose(request) => FromHelper::Encoded(compose::run(job, &files, request, context)?),
-        Command::Waveform(request) => FromHelper::Peaks(audio::waveform(job, &files, request)?),
-        Command::Pcm(request) => FromHelper::Encoded(audio::pcm(job, &files, request)?),
+        Command::Probe(request) => FromHelper::Probed(probe::run(job, files, request)?),
+        Command::Thumbnail(request) => FromHelper::Thumbnailed(picture::thumbnail(job, files, request)?),
+        Command::Transcode(request) => FromHelper::Encoded(transcode::run(job, files, request, context)?),
+        Command::Compose(request) => FromHelper::Encoded(compose::run(job, files, request, context)?),
+        Command::Waveform(request) => FromHelper::Peaks(audio::waveform(job, files, request)?),
+        Command::Pcm(request) => FromHelper::Encoded(audio::pcm(job, files, request)?),
         _ => return Err(JobError::Unsupported("not a job this helper runs".to_string())),
     })
 }
