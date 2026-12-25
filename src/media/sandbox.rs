@@ -15,7 +15,7 @@
 //! fatal, where the system does not have it; with `--require-sandbox` the helper takes no job without Landlock and the
 //! filter against new sockets ([`super::Options::refuse`]).
 //!
-//! - **No core dump** ([`no_core_dumps`], every Unix): a crash does not write what a file held to disk.
+//! - **No core dump**, and closed to the user's other processes: as every helper ([`crate::process`]).
 //! - **Landlock** (Linux, [`restrict`]): once, before the helper reads anything, the process is held to reading and
 //!   writing under its roots (`--root`, the server's media directories, which every job's directories must lie
 //!   within), reading `/proc/self` (its own memory figure), no TCP, no abstract Unix socket and no signal outside
@@ -31,22 +31,6 @@
 //!   server watches the helper's resident memory, which [`resident_bytes`] reports on Linux only.
 
 use std::path::PathBuf;
-
-/// No core dump, its hard limit kept.
-#[cfg(unix)]
-pub fn no_core_dumps() -> Result<(), String> {
-    use rlimit::Resource;
-    Resource::CORE
-        .get_hard()
-        .and_then(|hard| Resource::CORE.set(0, hard))
-        .map_err(|err| err.to_string())
-}
-
-/// Core dumps are a Unix's.
-#[cfg(not(unix))]
-pub fn no_core_dumps() -> Result<(), String> {
-    Ok(())
-}
 
 /// No socket made from here on by this thread or one it starts: `socket` and `io_uring_setup` answer `EACCES`.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -117,7 +101,11 @@ pub fn restrict(_roots: &[PathBuf]) -> Result<(bool, &'static str), String> {
 #[cfg(target_os = "linux")]
 pub fn set_memory_limit(mb: u64) -> Result<&'static str, String> {
     let bytes = mb.saturating_mul(1024 * 1024);
-    rlimit::setrlimit(rlimit::Resource::AS, bytes, bytes)
+    let limit = rustix::process::Rlimit {
+        current: Some(bytes),
+        maximum: Some(bytes),
+    };
+    rustix::process::setrlimit(rustix::process::Resource::As, limit)
         .map(|()| "set")
         .map_err(|err| err.to_string())
 }

@@ -19,8 +19,10 @@
 //! - `media` (feature `media`, or `system-ffmpeg`): FFmpeg for probing, thumbnails and transcoding (mr-moqui's
 //!   plans/Media.md §2.2).
 //! - [`log`]: the bounded log on standard error.
+//! - [`process`]: what each helper sets on its own process first.
 
 pub mod log;
 #[cfg(feature = "ffmpeg")]
 pub mod media;
 pub mod meshtastic;
+pub mod process;

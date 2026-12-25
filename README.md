@@ -11,6 +11,9 @@ Helpers:
 - [`meshtastic`](#meshtastic): a radio running Meshtastic, over USB serial or TCP, for Chat's Mesh.
 - [`media`](#media): FFmpeg, for probing, thumbnails and transcoding (feature `media`).
 
+Each first closes its own memory: no core file, and on Linux the process is not dumpable, so the system hands no core to
+a crash program (`core_pattern` with a `|`) and no other process of its user reads its memory.
+
 ## The GPL boundary
 
 - This repository is **GPL-3.0** ([LICENSE](LICENSE)); so is every binary built from it.
@@ -126,9 +129,8 @@ moqui-gpl-helper media -v
   sockets or links), reading `/proc/self`, no TCP, and (Landlock's ABI 6 and 9) no Unix socket or signal outside
   itself; a kernel without Landlock is a warning in its log. Without a root, or on macOS, each job is held by the
   helper's path checks alone.
-- With or without a root it writes no core file (where the system hands a crash to a program, Linux's `core_pattern`
-  with a `|`, that program decides what it keeps), and on 64-bit Linux a seccomp filter refuses it any new socket; it
-  speaks on its standard input and output alone.
+- With or without a root it leaves no core dump, as every helper, and on 64-bit Linux a seccomp filter refuses it any
+  new socket; it speaks on its standard input and output alone.
 - `--require-sandbox`: no job without Landlock (a kernel that has only a part of what it asks counts as having it) and the
   seccomp filter. Where one is missing, or no root is given, the hello is answered `refused` with the reason and the helper
   ends, so on macOS and Windows it takes no job at all. mr-moqui passes it when its conf's `media@require-sandbox` is on.
