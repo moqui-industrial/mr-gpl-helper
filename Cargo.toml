@@ -35,7 +35,7 @@ h264 = ["media"]
 # a full FFmpeg to the inputs it means to read.
 system-ffmpeg = ["ffmpeg"]
 # The media subcommand, however FFmpeg is linked: `media` or `system-ffmpeg` turns it on.
-ffmpeg = ["dep:ffmpeg-next", "dep:moqui-media", "dep:libc", "dep:landlock", "dep:rlimit", "dep:seccompiler"]
+ffmpeg = ["dep:ffmpeg-next", "dep:moqui-media", "dep:libc", "dep:landlock", "dep:seccompiler"]
 
 [dependencies]
 # The helper protocol's types, from mr-moqui (CC0): moqui-mesh's helper::proto alone, with default features off.
@@ -65,8 +65,9 @@ ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", 
 # O_NOFOLLOW for the media helper's inputs (a constant through std's OpenOptionsExt; no unsafe call), and the numbers of
 # the system calls it refuses itself.
 libc = { version = "0.2", optional = true }
-# The media helper's memory limit and its core dumps turned off, through a safe API.
-rlimit = { version = "0.12", optional = true }
+# Each helper's core dumps turned off and its memory closed to others (src/process.rs), and the media helper's memory
+# limit, through safe APIs.
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The media helper holds itself to its roots (plan D27) and makes no socket (a seccomp filter), both through safe APIs.

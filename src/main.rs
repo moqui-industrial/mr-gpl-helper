@@ -77,6 +77,9 @@ struct MediaArgs {
 
 fn main() {
     let args: Args = argh::from_env();
+    for line in mr_gpl_helper::process::close_memory() {
+        mr_gpl_helper::warn!("{line}");
+    }
     let code = match args.command {
         Command::Meshtastic(args) => run_meshtastic(args),
         #[cfg(feature = "ffmpeg")]
@@ -137,9 +140,6 @@ fn run_media(args: MediaArgs) -> i32 {
     // SVT_LOG_FILE named. Set before any thread starts.
     std::env::set_var("SVT_LOG", "1");
     std::env::remove_var("SVT_LOG_FILE");
-    if let Err(err) = media::sandbox::no_core_dumps() {
-        mr_gpl_helper::warn!("core dumps are not turned off: {err}");
-    }
     // Before anything is read: Landlock and the filter hold this thread and every thread started after it. What does not
     // hold it is a warning, and with --require-sandbox the reason the server gets in place of a hello.
     let mut missing = Vec::new();
