@@ -30,7 +30,7 @@ use ff::{codec, encoder, format, frame, media, ChannelLayout, Dictionary, Packet
 use ffmpeg_next as ff;
 use moqui_media::proto::{Encoded, Preset, Transcode};
 
-use super::av::{self, Chain};
+use super::av::{self, rescale, Chain};
 use super::files::JobFiles;
 use super::job::{Job, JobError, JobResult};
 use super::picture;
@@ -244,7 +244,7 @@ impl Trim {
 }
 
 /// The earliest first timestamp of these streams, in microseconds (0 when none says).
-fn shared_start_us(input: &Input, streams: &[usize]) -> i64 {
+pub(super) fn shared_start_us(input: &Input, streams: &[usize]) -> i64 {
     streams
         .iter()
         .filter_map(|&index| input.stream(index))
@@ -267,16 +267,6 @@ fn encoder_options(threads: usize, options: &[(String, String)]) -> Dictionary<'
     let mut all = vec![("threads".to_string(), threads.max(1).to_string())];
     all.extend(options.iter().cloned());
     dictionary(&all)
-}
-
-/// Rescales a timestamp between time bases.
-fn rescale(ts: i64, from: Rational, to: Rational) -> i64 {
-    if from.denominator() == 0 || to.numerator() == 0 {
-        return ts;
-    }
-    let num = i128::from(ts) * i128::from(from.numerator()) * i128::from(to.denominator());
-    let den = i128::from(from.denominator()) * i128::from(to.numerator());
-    i64::try_from(num / den).unwrap_or(ts)
 }
 
 /// What both pipes keep: the input stream, the output stream, where they are.

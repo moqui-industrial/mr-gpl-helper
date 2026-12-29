@@ -156,25 +156,20 @@ impl JobFiles {
                 cancel,
             });
         }
-        let real = self.input_path(path)?;
-        let file = open_no_follow(&real).map_err(|_| refused("an input cannot be opened"))?;
-        let meta = file.metadata().map_err(|_| refused("an input cannot be read"))?;
-        if !meta.is_file() {
-            return Err(refused("an input is not a regular file"));
-        }
-        if self.declared.max_input_bytes.is_some_and(|most| meta.len() > most) {
+        let input = open_file(&self.input_path(path)?, cancel)?;
+        if self.declared.max_input_bytes.is_some_and(|most| input.len > most) {
             return Err(JobError::BadInput(format!(
                 "the input is {} bytes, over the job's limit of {}",
-                meta.len(),
+                input.len,
                 self.declared.max_input_bytes.unwrap_or(0)
             )));
         }
-        Ok(InputFile {
-            from: InputBytes::File(file),
-            len: meta.len(),
-            pos: 0,
-            cancel,
-        })
+        Ok(input)
+    }
+
+    /// The job's own finished output opened to be read again, whatever its size.
+    pub fn open_made(&self, path: &str, cancel: Arc<AtomicBool>) -> JobResult<InputFile> {
+        open_file(&self.output_path(path)?, cancel)
     }
 
     /// Where an output goes: its name in its real directory, the work directory or one inside it.
@@ -222,6 +217,20 @@ impl JobFiles {
             (result, _) => result,
         }
     }
+}
+
+fn open_file(real: &Path, cancel: Arc<AtomicBool>) -> JobResult<InputFile> {
+    let file = open_no_follow(real).map_err(|_| refused("an input cannot be opened"))?;
+    let meta = file.metadata().map_err(|_| refused("an input cannot be read"))?;
+    if !meta.is_file() {
+        return Err(refused("an input is not a regular file"));
+    }
+    Ok(InputFile {
+        from: InputBytes::File(file),
+        len: meta.len(),
+        pos: 0,
+        cancel,
+    })
 }
 
 #[cfg(unix)]

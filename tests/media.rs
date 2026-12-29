@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use moqui_media::proto::{
     self, AdminPreset, ClientHello, Command, ErrorCode, FrameAt, FromHelper, ImageFormat, JobDirs, Pcm, Preset, Probe,
-    Thumbnail, Transcode, TranscodeParams, Waveform, WebFormat, Window, Windowed,
+    Strip, Thumbnail, Transcode, TranscodeParams, Waveform, WebFormat, Window, Windowed,
 };
 use mr_gpl_helper::media::{run, Exit, Options};
 
@@ -2636,4 +2636,202 @@ fn a_long_file_is_read_in_little_memory() {
         }
     }
     assert!(most > 0 && most < 300_000_000, "{most} bytes of memory");
+}
+
+// ---- A copy without metadata ----
+
+/// The streams of `from` in a new MP4 at `to`, with what a phone and its owner say in one: `said` of the file, words for a
+/// stream and a chapter, and with `track` a stream of data beside them, as a phone keeps where it went.
+fn with_words(from: &Path, to: &Path, said: &[(&str, &str)], track: bool) {
+    use ffmpeg_next as ff;
+    use ffmpeg_next::format::context::StreamIo;
+    let words = |pairs: &[(&str, &str)]| {
+        let mut words = ff::Dictionary::new();
+        for (key, value) in pairs {
+            words.set(key, value);
+        }
+        words
+    };
+    let mut input = ff::format::input(from).unwrap();
+    let output = StreamIo::from_write_seek(fs::File::create(to).unwrap()).unwrap();
+    let mut output = ff::format::output_to_stream(output, None, Some("mp4")).unwrap();
+    let copied = input.nb_streams() as usize;
+    for stream in input.streams() {
+        let mut out = output.add_stream(ff::encoder::find(ff::codec::Id::None)).unwrap();
+        out.set_parameters(stream.parameters());
+        out.set_metadata(words(&[("handler_name", "Camera of Bob")]));
+    }
+    if track {
+        let mut out = output.add_stream(ff::encoder::find(ff::codec::Id::None)).unwrap();
+        let mut data = ff::codec::Parameters::new();
+        data.set_medium(ff::media::Type::Data);
+        data.set_id(ff::codec::Id::BIN_DATA);
+        out.set_parameters(data);
+        out.set_time_base((1, 1000));
+    }
+    output.set_metadata(words(said));
+    output.add_chapter(1, (1, 1000), 0, 500, "At the lake").unwrap();
+    output.add_chapter(2, (1, 1000), 500, 1000, "On the way").unwrap();
+    output.write_header().unwrap();
+    if track {
+        let mut place = ff::Packet::copy(b"48.8577,2.2950");
+        place.set_stream(copied);
+        place.set_pts(Some(0));
+        place.set_dts(Some(0));
+        place.write_interleaved(&mut output).unwrap();
+    }
+    let bases: Vec<_> = input.streams().map(|stream| stream.time_base()).collect();
+    let mut packet = ff::Packet::empty();
+    while packet.read(&mut input).is_ok() {
+        let at = packet.stream();
+        packet.rescale_ts(bases[at], output.stream(at).unwrap().time_base());
+        packet.set_position(-1);
+        packet.write_interleaved(&mut output).unwrap();
+        packet = ff::Packet::empty();
+    }
+    output.write_trailer().unwrap();
+}
+
+fn strip(dirs: &Dirs, input: &str) -> Command {
+    Command::Strip(Strip {
+        dirs: dirs.job(),
+        input: dirs.input(input),
+        output: dirs.output("copy"),
+    })
+}
+
+fn stripped(helper: &mut Helper, dirs: &Dirs, input: &str) -> (proto::Encoded, proto::MediaInfo, Vec<u8>) {
+    let job = helper.send(strip(dirs, input));
+    let answer = helper.answer(job);
+    let FromHelper::Encoded(made) = answer else {
+        panic!("{input}: {answer:?}")
+    };
+    let info = helper.probed(dirs, &made.output);
+    let bytes = fs::read(&made.output).unwrap();
+    assert_eq!(bytes.len() as u64, made.bytes);
+    (made, info, bytes)
+}
+
+fn says(bytes: &[u8], words: &str) -> bool {
+    bytes.windows(words.len()).any(|part| part == words.as_bytes())
+}
+
+/// A phone's film is copied with its picture, its turn and its sound, and says nothing: of the file, of a stream, in a track
+/// beside them, of a chapter, or in the picture's own data, where its encoder wrote its settings.
+#[test]
+fn a_copy_of_a_film_says_nothing_of_it() {
+    let dirs = Dirs::new();
+    let (mut helper, hello) = Helper::ready();
+    assert!(hello.strips());
+    let said = [
+        ("location", "+48.8577+002.2950/"),
+        ("title", "Birthday"),
+        ("artist", "Bob Jones"),
+        ("comment", "for Carol"),
+        ("creation_time", "2024-05-05T10:00:00Z"),
+    ];
+    let film = dirs.input.join("film.mp4");
+    with_words(&fixture("clip.mp4"), &film, &said, true);
+    let words = ["48.8577", "Birthday", "Bob", "for Carol", "At the lake", "x264", "Lavf"];
+    let before = fs::read(&film).unwrap();
+    assert!(words.iter().all(|word| says(&before, word)));
+    let (made, info, bytes) = stripped(&mut helper, &dirs, "film.mp4");
+    for word in words {
+        assert!(!says(&bytes, word), "{word}");
+    }
+    assert_eq!(
+        (made.container.as_str(), made.video_codec.as_deref()),
+        ("mp4", Some("h264"))
+    );
+    let of_file = helper.probed(&dirs, &dirs.input("film.mp4"));
+    let shown = |info: &proto::MediaInfo| {
+        let video = stream(info, proto::StreamKind::Video);
+        let audio = stream(info, proto::StreamKind::Audio);
+        let chapters: Vec<_> = info.chapters.iter().map(|chapter| chapter.start_ms).collect();
+        (
+            video.width,
+            video.height,
+            video.duration_ms,
+            audio.duration_ms,
+            chapters,
+        )
+    };
+    assert_eq!(shown(&info), shown(&of_file));
+    assert!(info
+        .chapters
+        .iter()
+        .all(|chapter| chapter.title.as_deref().unwrap_or("").is_empty()));
+    // nothing but the picture, the sound and the chapters' own track
+    assert_eq!(info.streams.len(), 3);
+
+    let turned = |info: &proto::MediaInfo| stream(info, proto::StreamKind::Video).rotation;
+    let of_file = helper.probed(&dirs, &dirs.input("rotated.mp4"));
+    let (_, info, _) = stripped(&mut helper, &dirs, "rotated.mp4");
+    assert!(turned(&info).is_some() && turned(&info) == turned(&of_file));
+    // the same from windows
+    let (job_dirs, input) = in_windows(&dirs, &film);
+    let job = helper.send(Command::Strip(Strip {
+        dirs: job_dirs,
+        input,
+        output: dirs.output("windows"),
+    }));
+    let (answer, _) = helper.answer_in_windows(&dirs, job, &film);
+    assert!(matches!(answer, FromHelper::Encoded(_)), "{answer:?}");
+    assert!(fs::read(dirs.output("windows")).unwrap() == bytes);
+}
+
+/// Music keeps its title, artist, album and track. A recording's title, which a recorder takes from the place, goes; and so
+/// does all else.
+#[test]
+fn a_copy_of_music_keeps_its_name_and_one_of_a_recording_does_not() {
+    let dirs = Dirs::new();
+    let (mut helper, _) = Helper::ready();
+    let tags = |info: &proto::MediaInfo| -> Vec<String> {
+        let kept = ["title", "artist", "album", "track", "comment", "location"];
+        info.tags
+            .keys()
+            .filter(|key| kept.contains(&key.as_str()))
+            .cloned()
+            .collect()
+    };
+    let song = [
+        ("title", "Morning"),
+        ("artist", "Ann"),
+        ("comment", "bought"),
+        ("location", "+48.8577+002.2950/"),
+    ];
+    with_words(&fixture("tone.mp3"), &dirs.input.join("song.m4a"), &song, false);
+    let (made, info, bytes) = stripped(&mut helper, &dirs, "song.m4a");
+    assert_eq!(
+        (made.container.as_str(), tags(&info)),
+        ("m4a", vec!["artist".into(), "title".into()])
+    );
+    assert!(!says(&bytes, "bought") && !says(&bytes, "48.8577"));
+    let memo = [("title", "12 Lake Street"), ("comment", "bought")];
+    with_words(&fixture("tone.mp3"), &dirs.input.join("memo.m4a"), &memo, false);
+    let (_, info, bytes) = stripped(&mut helper, &dirs, "memo.m4a");
+    assert!(tags(&info).is_empty() && !says(&bytes, "Lake"));
+    for (name, container) in [("clip.webm", "webm"), ("tone.mp3", "mp3"), ("tone.wav", "wav")] {
+        let (made, info, bytes) = stripped(&mut helper, &dirs, name);
+        assert_eq!(
+            (made.container.as_str(), tags(&info)),
+            (container, Vec::new()),
+            "{name}"
+        );
+        assert!(!says(&bytes, "Test clip") && !says(&bytes, "libvpx"), "{name}");
+    }
+    let job = helper.send(strip(&dirs, "truncated.mp4"));
+    assert_eq!(helper.error_code(job), ErrorCode::BadInput);
+}
+
+/// A copy cancelled on its way leaves no file.
+#[test]
+fn a_cancelled_copy_leaves_nothing() {
+    let dirs = Dirs::new();
+    let mut helper = held();
+    let job = helper.send(strip(&dirs, "clip.mp4"));
+    assert!(matches!(helper.next_line(), FromHelper::Progress(_)));
+    helper.raw(&proto::Request::new(job, Command::Cancel).encode().unwrap());
+    assert_eq!(helper.error_code(job), ErrorCode::Cancelled);
+    assert!(dirs.work_files().is_empty());
 }

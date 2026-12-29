@@ -172,9 +172,17 @@ pub fn ffmpeg_version() -> String {
 /// An input opened through the helper's own file handle, held to [`DEMUXERS`] and no protocol. `cancel` is also
 /// FFmpeg's interrupt callback, so a cancel reaches its own loops, not only its reads.
 pub fn open_input(file: InputFile, cancel: Arc<AtomicBool>) -> JobResult<Input> {
+    open_input_with(file, cancel, &[])
+}
+
+/// [`open_input`] with options of the caller's own for the demuxer, never a request's.
+pub fn open_input_with(file: InputFile, cancel: Arc<AtomicBool>, own: &[(&str, &str)]) -> JobResult<Input> {
     let io = StreamIo::from_read_seek(file)
         .map_err(|err| JobError::Internal(format!("an input could not be wrapped: {err}")))?;
     let mut options = Dictionary::new();
+    for (name, value) in own {
+        options.set(name, value);
+    }
     options.set("protocol_whitelist", "none");
     options.set("format_whitelist", DEMUXERS);
     options.set("codec_whitelist", &DECODERS.join(","));
@@ -216,6 +224,16 @@ pub fn ms(ts: i64, time_base: Rational) -> u64 {
     }
     let ms = i128::from(ts) * i128::from(time_base.numerator()) * 1000 / i128::from(time_base.denominator());
     u64::try_from(ms.max(0)).unwrap_or(u64::MAX)
+}
+
+/// Rescales a timestamp between time bases.
+pub fn rescale(ts: i64, from: Rational, to: Rational) -> i64 {
+    if from.denominator() == 0 || to.numerator() == 0 {
+        return ts;
+    }
+    let num = i128::from(ts) * i128::from(from.numerator()) * i128::from(to.denominator());
+    let den = i128::from(from.denominator()) * i128::from(to.numerator());
+    i64::try_from(num / den).unwrap_or(ts)
 }
 
 /// The input's duration in milliseconds, when it says.
