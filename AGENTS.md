@@ -28,7 +28,7 @@ and clippy also with `--features media` and `PKG_CONFIG_PATH=<prefix>/lib/pkgcon
 tests use the tiny files of `tests/fixtures/media` (keep each well under 100 KB) and make their hostile inputs
 themselves. Keep `unsafe_code = "forbid"`: what ffmpeg-next has no safe call for (hardware decoding) is left out.
 
-Use `CARGO_BUILD_JOBS=4`. Tests run against the fake radio (`src/meshtastic/fake.rs`, feature `fake`) over TCP and a
+Tests run against the fake radio (`src/meshtastic/fake.rs`, feature `fake`) over TCP and a
 socket pair; unit tests sit beside their module in `<name>_tests.rs`. Never put credential-shaped literals in tests
 (build them, as `fake::test_key` does).
 

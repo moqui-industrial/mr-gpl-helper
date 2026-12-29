@@ -126,7 +126,7 @@ fetch_all() {
     fetch "$(basename "$FFMPEG_URL")" "$FFMPEG_URL" "$FFMPEG_SHA256"
 }
 
-H264=0 PROGRAMS=0 JOBS=${BUILD_JOBS:-4} CACHE='' ONLY='' PREFIX='' FETCH=0
+H264=0 PROGRAMS=0 JOBS=${BUILD_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo 4)} CACHE='' ONLY='' PREFIX='' FETCH=0
 while [ $# -gt 0 ]; do
     case $1 in
         --h264) H264=1 ;;
