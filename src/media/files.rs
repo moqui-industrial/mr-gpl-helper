@@ -20,6 +20,8 @@
 //!   of them is refused; it is opened by its resolved path without following a link at its end, and read through an
 //!   [`InputFile`] that stops at the length it had when opened and fails every read once the job is cancelled; one
 //!   over the job's `max_input_bytes` is bad input, refused before FFmpeg reads a byte;
+//! - an input the job has in windows ([`super::window`]) is no file: its window file is checked and opened as an input
+//!   is, and the [`InputFile`] asks mr-moqui for each part FFmpeg reads;
 //! - an output's directory is resolved and must be the work directory or inside it; the file is written under a
 //!   temporary name made with `create_new` (never through an existing file or link) and renamed when complete
 //!   ([`OutputFile`]); dropped before that, the temporary file is removed. Every write goes through an [`OutputWriter`],
@@ -36,15 +38,18 @@ use std::sync::Arc;
 use moqui_media::proto::JobDirs;
 
 use super::job::{JobError, JobResult};
+use super::window::{WindowPort, WindowedInput};
 
 /// A job's directories, resolved.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct JobFiles {
     inputs: Vec<PathBuf>,
     work: PathBuf,
     declared: JobDirs,
     /// An output of the job was to go past its most bytes.
     over: Arc<AtomicBool>,
+    /// Where the job asks for the windows of its source.
+    windows: Option<WindowPort>,
 }
 
 fn refused(rule: &str) -> JobError {
@@ -92,7 +97,14 @@ impl JobFiles {
             work,
             declared: dirs.clone(),
             over: Arc::default(),
+            windows: None,
         })
+    }
+
+    /// The files of a job that asks for windows of its source at `port`.
+    pub(super) fn asking_at(mut self, port: WindowPort) -> JobFiles {
+        self.windows = Some(port);
+        self
     }
 
     /// The real path of an input: a regular file inside an input directory or the work directory.
@@ -125,6 +137,25 @@ impl JobFiles {
 
     /// An input opened for reading, its reads failing once `cancel` is set.
     pub fn open_input(&self, path: &str, cancel: Arc<AtomicBool>) -> JobResult<InputFile> {
+        if let Some(windowed) = self
+            .declared
+            .windowed
+            .as_ref()
+            .filter(|windowed| windowed.input == path)
+        {
+            let port = self
+                .windows
+                .clone()
+                .ok_or_else(|| JobError::Internal("a source in windows with nowhere to ask".to_string()))?;
+            let file = open_no_follow(&self.input_path(&windowed.file)?)
+                .map_err(|_| refused("a job's window file cannot be opened"))?;
+            return Ok(InputFile {
+                from: InputBytes::Windows(WindowedInput::new(port, file, windowed.bytes)),
+                len: windowed.bytes,
+                pos: 0,
+                cancel,
+            });
+        }
         let real = self.input_path(path)?;
         let file = open_no_follow(&real).map_err(|_| refused("an input cannot be opened"))?;
         let meta = file.metadata().map_err(|_| refused("an input cannot be read"))?;
@@ -139,7 +170,7 @@ impl JobFiles {
             )));
         }
         Ok(InputFile {
-            file,
+            from: InputBytes::File(file),
             len: meta.len(),
             pos: 0,
             cancel,
@@ -176,10 +207,14 @@ impl JobFiles {
         OutputFile::create(real, job, limit)
     }
 
-    /// A job's `result`, or that its output is over the most, whatever FFmpeg made of the write that was refused.
+    /// A job's `result`, or that its source could not be read, or its output is over the most, whatever FFmpeg made of
+    /// the read that failed or the write that was refused.
     pub fn held<T>(&self, result: JobResult<T>) -> JobResult<T> {
         match (result, self.declared.max_output_bytes) {
             (Err(JobError::Cancelled), _) => Err(JobError::Cancelled),
+            _ if self.windows.as_ref().is_some_and(WindowPort::failed) => {
+                Err(JobError::Internal("the source could not be read".to_string()))
+            }
             (_, Some(most)) if self.over.load(Ordering::Relaxed) => Err(JobError::Unsupported(format!(
                 "what is made of the file is over {} MiB, the most for a file of its size",
                 most / (1024 * 1024)
@@ -200,10 +235,16 @@ fn open_no_follow(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).open(path)
 }
 
+/// Where an input's bytes come from.
+enum InputBytes {
+    File(File),
+    Windows(WindowedInput),
+}
+
 /// An input as FFmpeg reads it: no further than its length when opened, and every read an error once the job is
 /// cancelled (FFmpeg then stops wherever it is).
 pub struct InputFile {
-    file: File,
+    from: InputBytes,
     len: u64,
     pos: u64,
     cancel: Arc<AtomicBool>,
@@ -229,7 +270,10 @@ impl Read for InputFile {
         if want == 0 {
             return Ok(0);
         }
-        let read = self.file.read(&mut buf[..want])?;
+        let read = match &mut self.from {
+            InputBytes::File(file) => file.read(&mut buf[..want])?,
+            InputBytes::Windows(windows) => windows.read_at(self.pos, &mut buf[..want], &self.cancel)?,
+        };
         self.pos += read as u64;
         Ok(read)
     }
@@ -248,7 +292,10 @@ impl Seek for InputFile {
         let Some(target) = target else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a seek before the start"));
         };
-        self.pos = self.file.seek(SeekFrom::Start(target))?;
+        self.pos = match &mut self.from {
+            InputBytes::File(file) => file.seek(SeekFrom::Start(target))?,
+            InputBytes::Windows(_) => target,
+        };
         Ok(self.pos)
     }
 }

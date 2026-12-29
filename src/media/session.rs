@@ -22,6 +22,8 @@
 //! - **One job at a time.** Whether a job runs is one flag under a lock; the job's thread writes its final line and
 //!   clears the flag under that lock, so the next request, which mr-moqui sends after reading that line, is never
 //!   answered `busy`.
+//! - **Windows.** A `window` line is handed to the running job, which waits for it ([`super::window`]); the loop never
+//!   waits for the job, so a `cancel` is read whatever the job waits for.
 //! - **Ending.** `shutdown` or the end of input cancels a running job and waits a little for it to remove its
 //!   temporary output, then ends (exit 0); `accepted` answers `shutdown` after the job's own last line. Standard
 //!   output closed ends the helper (exit 3).
@@ -35,13 +37,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use moqui_media::proto::{
-    self, Accepted, ClientHello, Command, ErrorCode, FromHelper, HelperHello, ReadLine, Request, MAX_NAME,
+    self, Accepted, ClientHello, Command, ErrorCode, FromHelper, HelperHello, ReadLine, Request, Window, MAX_NAME,
 };
 
 use super::av::{self, Capabilities};
 use super::files::JobFiles;
 use super::job::{clean, Job, JobError, JobResult};
 use super::presets::{self, Context};
+use super::window::WindowPort;
 use super::{audio, compose, picture, probe, sandbox, transcode, Exit, Options};
 use crate::log::cut;
 use crate::{debug, error, info, warn};
@@ -49,6 +52,9 @@ use crate::{debug, error, info, warn};
 const HELPER_NAME: &str = "moqui-gpl-helper media";
 /// The lines waiting for the loop; a full channel blocks the reader, never grows a queue.
 const CHANNEL_DEPTH: usize = 64;
+
+/// The windows waiting for a job, which asks for one at a time; one past them answers nothing it asked for.
+const WINDOWS_DEPTH: usize = 2;
 
 /// Control leaves the loop with the reason it ended.
 type Flow = Result<(), Exit>;
@@ -104,6 +110,8 @@ enum Event {
 struct Running {
     job: u64,
     cancel: Arc<AtomicBool>,
+    /// The windows the job asks for, one at a time: mr-moqui writes one for each `read`.
+    windows: SyncSender<Window>,
     handle: JoinHandle<()>,
 }
 
@@ -226,6 +234,15 @@ impl Session {
                         running.cancel.store(true, Ordering::Relaxed);
                     }
                     _ => debug!("job {job}: cancel for no running job"),
+                }
+                Ok(())
+            }
+            Command::Window(window) => {
+                match &self.running {
+                    Some(running) if running.job == job => {
+                        let _ = running.windows.try_send(window);
+                    }
+                    _ => debug!("job {job}: a window for no running job"),
                 }
                 Ok(())
             }
@@ -358,6 +375,7 @@ impl Session {
         *busy = Some(job);
         drop(busy);
         let cancel = Arc::new(AtomicBool::new(false));
+        let (windows, answers) = mpsc::sync_channel(WINDOWS_DEPTH);
         let worker = Worker {
             job,
             command,
@@ -367,6 +385,7 @@ impl Session {
             hold: self.options.hold_jobs,
             cancel: cancel.clone(),
             out: self.out.clone(),
+            windows: WindowPort::new(job, self.out.clone(), answers),
             busy: self.busy.clone(),
             tx: self.tx.clone(),
         };
@@ -375,7 +394,12 @@ impl Session {
             .spawn(move || worker.run())
         {
             Ok(handle) => {
-                self.running = Some(Running { job, cancel, handle });
+                self.running = Some(Running {
+                    job,
+                    cancel,
+                    windows,
+                    handle,
+                });
                 Ok(())
             }
             Err(err) => {
@@ -414,6 +438,7 @@ struct Worker {
     hold: bool,
     cancel: Arc<AtomicBool>,
     out: Out,
+    windows: WindowPort,
     busy: Arc<Mutex<Option<u64>>>,
     tx: SyncSender<Event>,
 }
@@ -431,7 +456,13 @@ impl Worker {
             self.context.threads,
         );
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            execute(&mut job, &self.command, &self.roots, &self.context)
+            execute(
+                &mut job,
+                &self.command,
+                &self.roots,
+                &self.context,
+                self.windows.clone(),
+            )
         }));
         let line = match outcome {
             Ok(Ok(line)) => {
@@ -465,11 +496,17 @@ impl Worker {
 }
 
 /// A job's command run: its answer, or why it failed.
-fn execute(job: &mut Job, command: &Command, roots: &[std::path::PathBuf], context: &Context) -> JobResult<FromHelper> {
+fn execute(
+    job: &mut Job,
+    command: &Command,
+    roots: &[std::path::PathBuf],
+    context: &Context,
+    windows: WindowPort,
+) -> JobResult<FromHelper> {
     let dirs = command
         .dirs()
         .ok_or_else(|| JobError::Internal("a command with no directories is not a job".to_string()))?;
-    let files = JobFiles::resolve(dirs, roots)?;
+    let files = JobFiles::resolve(dirs, roots)?.asking_at(windows);
     let answered = answer(job, command, &files, context);
     files.held(answered)
 }

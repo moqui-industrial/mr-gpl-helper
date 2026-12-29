@@ -145,13 +145,17 @@ answered with the FFmpeg version, the decoders and encoders of the build, the ha
 those allowed, the presets it makes, and what of its limits on itself does not hold on this system (`missing`: Landlock, the
 seccomp filter, core dumps, the memory limit).
 
+- **A source in windows** (protocol 3, `src/media/window.rs`): a job whose `dirs` name its input as `windowed` has no file of
+  it. The helper asks for the parts FFmpeg reads with `read` lines, one at a time, and takes each from the job's window file
+  once mr-moqui answers `window`: 64 KiB somewhere new, up to 1 MiB where it reads on, the last four kept. So a probe of a
+  long film reads its index and first frames alone. A part mr-moqui does not have fails the job, and a `cancel` ends the wait.
 - `probe`: container, duration, bit rate; each stream's codec, size, rotation (from the display matrix), frame rate,
-  sample rate, channels, bit rate, duration and language; tags (the container's, then those of the audio stream of a file with no video, where Ogg and Opus
-  keep them), chapters, and whether there is cover art.
+  sample rate, channels, bit rate, duration and language; tags (the container's, then those of the audio stream of a file
+  with no video, where Ogg and Opus keep them), chapters, and whether there is cover art.
 - `thumbnail`: a JPEG or PNG of the frame at a time, or of the best of the first milliseconds (the keyframes and six frames
   across the window, scored by the variance of their brightness), turned upright and fitted into the box. WebP is
   answered `not_available`: the build has no WebP encoder.
-- An input over its job's `max_input_bytes` is `bad_input` before FFmpeg reads it; an output is written to at most the job's
+- An input file over its job's `max_input_bytes` is `bad_input` before FFmpeg reads it; an output is written to at most the job's
   `max_output_bytes`, and the job is then `unsupported` and leaves no file; decoders and encoders use the
   hello's `threads` (at most 16; 4 at most when it says none).
 - `transcode` by preset: `web-video` (WebM, VP9 and Opus; MP4, H.264 and AAC with `web_format` `mp4` in the
@@ -168,8 +172,8 @@ seccomp filter, core dumps, the memory limit).
   a line's (`src/media/compose.rs`).
 
 **Files.** The helper checks every path itself (links resolved, inside the job's directories, inside its roots) and
-opens each file itself: FFmpeg gets the helper's file handles, no path, no protocol (`protocol_whitelist=none`), and
-only the demuxers and decoders the helper lists, with mov's data references off, so a playlist inside a file (HLS or
+opens each file itself: FFmpeg gets the helper's file handles (or its reader of windows), no path, no protocol
+(`protocol_whitelist=none`), and only the demuxers and decoders the helper lists, with mov's data references off, so a playlist inside a file (HLS or
 concat in an AVI, the known file-read attack) opens nothing. Outputs are written under a temporary name in the work
 directory and renamed when complete; a failed or cancelled job leaves nothing. Errors and logs never hold a path or
 anything the file holds; FFmpeg's own log is off unless `-v`, and SVT-AV1's is held to errors. Decoders take

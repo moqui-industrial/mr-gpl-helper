@@ -23,7 +23,7 @@
 #![cfg(feature = "ffmpeg")]
 
 use std::fs;
-use std::io::{BufRead, BufReader, PipeWriter, Write};
+use std::io::{BufRead, BufReader, PipeWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use moqui_media::proto::{
     self, AdminPreset, ClientHello, Command, ErrorCode, FrameAt, FromHelper, ImageFormat, JobDirs, Pcm, Preset, Probe,
-    Thumbnail, Transcode, TranscodeParams, Waveform, WebFormat,
+    Thumbnail, Transcode, TranscodeParams, Waveform, WebFormat, Window, Windowed,
 };
 use mr_gpl_helper::media::{run, Exit, Options};
 
@@ -92,6 +92,7 @@ impl Dirs {
             work: s(&self.work),
             max_input_bytes: None,
             max_output_bytes: None,
+            windowed: None,
         }
     }
 
@@ -2361,6 +2362,213 @@ fn compose_refuses_a_picture_outside_its_directories() {
     assert_eq!(helper.error_code(job), ErrorCode::Refused);
     assert!(recording.dirs.work_files().is_empty());
     helper.close();
+}
+
+// ---- A source in windows ----
+
+/// The job's directories with the fixture or file `source` given in windows, named `film`; no file is at that name.
+fn in_windows(dirs: &Dirs, source: &Path) -> (JobDirs, String) {
+    let input = dirs.input("film");
+    fs::write(dirs.input.join(".window"), b"").unwrap();
+    let mut job = dirs.job();
+    job.windowed = Some(Windowed {
+        input: input.clone(),
+        bytes: fs::metadata(source).unwrap().len(),
+        file: dirs.input(".window"),
+    });
+    // what a file may be is no limit of a source that is not copied
+    job.max_input_bytes = Some(16);
+    (job, input)
+}
+
+impl Helper {
+    /// The final line of job `job`, each window it asks for of `source` given as mr-moqui gives it; what it asked for.
+    fn answer_in_windows(&mut self, dirs: &Dirs, job: u64, source: &Path) -> (FromHelper, Vec<(u64, u32)>) {
+        let mut source = fs::File::open(source).unwrap();
+        let mut asked = Vec::new();
+        loop {
+            match self.next_line() {
+                FromHelper::Progress(_) => {}
+                FromHelper::Read(read) => {
+                    assert_eq!((read.job, read.read), (job, asked.len() as u64 + 1));
+                    asked.push((read.offset, read.bytes));
+                    let mut window = Vec::new();
+                    source.seek(SeekFrom::Start(read.offset)).unwrap();
+                    let bytes = u64::from(read.bytes);
+                    (&mut source).take(bytes).read_to_end(&mut window).unwrap();
+                    fs::write(dirs.input.join(".window"), &window).unwrap();
+                    self.window(job, read.read, Some(window.len() as u32));
+                }
+                line => return (line, asked),
+            }
+        }
+    }
+
+    fn window(&mut self, job: u64, read: u64, bytes: Option<u32>) {
+        let window = Command::Window(Window { read, bytes });
+        self.raw(&proto::Request::new(job, window).encode().unwrap());
+    }
+}
+
+/// Each job on a source in windows answers what it answers on the file.
+#[test]
+fn a_source_in_windows_is_read_as_its_file_is() {
+    let dirs = Dirs::new();
+    let (mut helper, hello) = Helper::ready();
+    assert!(hello.reads_windows());
+    for name in ["clip.mp4", "clip.webm", "tone.mp3", "tone.wav"] {
+        let of_file = helper.probed(&dirs, &dirs.input(name));
+        let (job_dirs, input) = in_windows(&dirs, &fixture(name));
+        let job = helper.send(Command::Probe(Probe { dirs: job_dirs, input }));
+        let (answer, _) = helper.answer_in_windows(&dirs, job, &fixture(name));
+        assert!(
+            matches!(&answer, FromHelper::Probed(probed) if probed.info == of_file),
+            "{name}: {answer:?}"
+        );
+    }
+    let picture = |dirs: JobDirs, input: String, output: String| {
+        Command::Thumbnail(Thumbnail {
+            dirs,
+            input,
+            at: FrameAt::TimeMs(500),
+            max_width: 320,
+            max_height: 320,
+            format: ImageFormat::Png,
+            output,
+        })
+    };
+    let job = helper.send(picture(dirs.job(), dirs.input("clip.mp4"), dirs.output("file.png")));
+    assert!(matches!(helper.answer(job), FromHelper::Thumbnailed(_)));
+    let (job_dirs, input) = in_windows(&dirs, &fixture("clip.mp4"));
+    let job = helper.send(picture(job_dirs, input, dirs.output("windows.png")));
+    let (answer, _) = helper.answer_in_windows(&dirs, job, &fixture("clip.mp4"));
+    assert!(matches!(answer, FromHelper::Thumbnailed(_)), "{answer:?}");
+    let made = |name: &str| fs::read(dirs.output(name)).unwrap();
+    assert_eq!(made("file.png"), made("windows.png"));
+    let peaks = |dirs: JobDirs, input: String| Command::Waveform(Waveform { dirs, input, peaks: 20 });
+    let job = helper.send(peaks(dirs.job(), dirs.input("tone.mp3")));
+    let FromHelper::Peaks(of_file) = helper.answer(job) else {
+        panic!("no peaks")
+    };
+    let (job_dirs, input) = in_windows(&dirs, &fixture("tone.mp3"));
+    let job = helper.send(peaks(job_dirs, input));
+    let (answer, _) = helper.answer_in_windows(&dirs, job, &fixture("tone.mp3"));
+    assert!(
+        matches!(&answer, FromHelper::Peaks(peaks) if peaks.peaks == of_file.peaks),
+        "{answer:?}"
+    );
+}
+
+/// clip.mp4 as a film of 3 GB: its frames, then nothing (a sparse file), with its index at the end or at the front.
+fn long_film(path: &Path, index_first: bool) {
+    const LENGTH: u64 = 3_000_000_000;
+    let clip = fs::read(fixture("clip.mp4")).unwrap();
+    let mut boxes = Vec::new();
+    let mut at = 0;
+    while at < clip.len() {
+        let size = u32::from_be_bytes(clip[at..at + 4].try_into().unwrap()) as usize;
+        boxes.push((&clip[at + 4..at + 8], at, size));
+        at += size;
+    }
+    let find = |kind: &[u8]| *boxes.iter().find(|(name, ..)| *name == kind).unwrap();
+    let (_, ftyp, ftyp_size) = find(b"ftyp");
+    let (_, moov, moov_size) = find(b"moov");
+    let (_, mdat, mdat_size) = find(b"mdat");
+    let mut index = clip[moov..moov + moov_size].to_vec();
+    // the frames start after a header of 16 bytes (a box of over 4 GB may be), behind the index when it is first
+    let frames = ftyp_size + if index_first { moov_size } else { 0 } + 16;
+    let moved = frames as i64 - (mdat as i64 + 8);
+    let tables: Vec<usize> = (0..index.len() - 4)
+        .filter(|&at| &index[at..at + 4] == b"stco")
+        .collect();
+    for table in tables {
+        let number = |index: &[u8], at: usize| u32::from_be_bytes(index[at..at + 4].try_into().unwrap());
+        for entry in 0..number(&index, table + 8) as usize {
+            let at = table + 12 + entry * 4;
+            let offset = (i64::from(number(&index, at)) + moved) as u32;
+            index[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+        }
+    }
+    let mut film = fs::File::create(path).unwrap();
+    film.write_all(&clip[ftyp..ftyp + ftyp_size]).unwrap();
+    if index_first {
+        film.write_all(&index).unwrap();
+    }
+    film.write_all(&1u32.to_be_bytes()).unwrap();
+    film.write_all(b"mdat").unwrap();
+    film.write_all(&LENGTH.to_be_bytes()).unwrap();
+    film.write_all(&clip[mdat + 8..mdat + mdat_size]).unwrap();
+    film.set_len(frames as u64 - 16 + LENGTH).unwrap();
+    if !index_first {
+        film.seek(SeekFrom::End(0)).unwrap();
+        film.write_all(&index).unwrap();
+    }
+}
+
+/// A probe of a long film, and its poster, ask for its index and its first frames, wherever the index is.
+#[test]
+fn a_probe_of_a_long_film_reads_little_of_it() {
+    let dirs = Dirs::new();
+    let (mut helper, _) = Helper::ready();
+    let film = dirs.outside.join("film.mp4");
+    for index_first in [true, false] {
+        long_film(&film, index_first);
+        let (job_dirs, input) = in_windows(&dirs, &film);
+        let job = helper.send(Command::Probe(Probe {
+            dirs: job_dirs.clone(),
+            input: input.clone(),
+        }));
+        let (answer, asked) = helper.answer_in_windows(&dirs, job, &film);
+        assert!(
+            matches!(&answer, FromHelper::Probed(probed) if probed.info.streams.len() == 2),
+            "{answer:?}"
+        );
+        let read: u64 = asked.iter().map(|(_, bytes)| u64::from(*bytes)).sum();
+        assert!(read <= 512 * 1024, "index first {index_first}: {asked:?}");
+        let job = helper.send(Command::Thumbnail(Thumbnail {
+            dirs: job_dirs,
+            input,
+            at: FrameAt::TimeMs(0),
+            max_width: 320,
+            max_height: 320,
+            format: ImageFormat::Jpeg,
+            output: dirs.output("poster.jpg"),
+        }));
+        let (answer, asked) = helper.answer_in_windows(&dirs, job, &film);
+        assert!(matches!(answer, FromHelper::Thumbnailed(_)), "{answer:?}");
+        let read: u64 = asked.iter().map(|(_, bytes)| u64::from(*bytes)).sum();
+        assert!(read <= 512 * 1024, "index first {index_first}: {asked:?}");
+    }
+}
+
+/// A window mr-moqui does not have fails the job, whatever was made by then; a cancel ends the wait for one.
+#[test]
+fn a_window_not_to_be_had_fails_the_job_and_a_cancel_ends_the_wait() {
+    let dirs = Dirs::new();
+    let (mut helper, _) = Helper::ready();
+    let transcode = |dirs: &Dirs| {
+        let (job_dirs, input) = in_windows(dirs, &fixture("clip.webm"));
+        Command::Transcode(Transcode {
+            dirs: job_dirs,
+            input,
+            preset: Preset::WebVideo,
+            params: TranscodeParams::default(),
+            output: dirs.output("out.webm"),
+        })
+    };
+    let job = helper.send(transcode(&dirs));
+    let FromHelper::Read(read) = helper.next_line() else {
+        panic!("no window asked for")
+    };
+    helper.window(job, read.read, None);
+    assert_eq!(helper.error_code(job), ErrorCode::Internal);
+    assert!(dirs.work_files().is_empty(), "{:?}", dirs.work_files());
+    let job = helper.send(transcode(&dirs));
+    assert!(matches!(helper.next_line(), FromHelper::Read(_)));
+    helper.raw(&proto::Request::new(job, Command::Cancel).encode().unwrap());
+    assert_eq!(helper.error_code(job), ErrorCode::Cancelled);
+    assert!(dirs.work_files().is_empty());
+    assert_eq!(helper.close(), Exit::Done);
 }
 
 /// Ogg keeps a recording's title on its audio stream: a probe tells it as the file's.

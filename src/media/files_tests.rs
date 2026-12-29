@@ -45,6 +45,7 @@ impl Temp {
             work: self.s("work"),
             max_input_bytes: None,
             max_output_bytes: None,
+            windowed: None,
         }
     }
 
@@ -79,6 +80,7 @@ fn directories_must_exist_and_lie_within_the_roots() {
         work: temp.s("work"),
         max_input_bytes: None,
         max_output_bytes: None,
+        windowed: None,
     };
     assert!(matches!(JobFiles::resolve(&missing, &[]), Err(JobError::Refused(_))));
 }

@@ -20,6 +20,8 @@
 //!   writes only through the helper's own handles (custom I/O; an output at most the job's `max_output_bytes`), with no
 //!   protocol it may open and only the demuxers and decoders listed in [`av`], so a playlist inside a file cannot make
 //!   it open anything else. Outputs are written to a temporary name in the work directory and renamed when complete; a failed or cancelled job leaves none.
+//! - **Windows.** An input may be one mr-moqui keeps and gives the job the parts of that it asks for ([`window`]); FFmpeg
+//!   reads it through the same custom I/O.
 //! - **Limits.** On Linux the process holds itself with Landlock to the roots it is started with (`--root`, before
 //!   it reads anything) and sets the hello's memory limit as its address-space limit; on macOS the server watches its
 //!   resident memory ([`sandbox`]).
@@ -28,7 +30,7 @@
 //!
 //! Modules: [`session`] (the loop and the job thread), [`files`], [`av`] (FFmpeg: inputs, decoders, filter chains,
 //! what the build has), [`probe`], [`picture`] (thumbnails and posters), [`transcode`], [`compose`] (a recording in one video), [`audio`] (PCM and waveforms),
-//! [`presets`], [`sandbox`].
+//! [`presets`], [`sandbox`], [`window`] (inputs in windows).
 
 pub mod audio;
 pub mod av;
@@ -41,6 +43,7 @@ pub mod probe;
 pub mod sandbox;
 mod session;
 pub mod transcode;
+pub mod window;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
