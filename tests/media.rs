@@ -2363,6 +2363,30 @@ fn compose_refuses_a_picture_outside_its_directories() {
     helper.close();
 }
 
+/// Ogg keeps a recording's title on its audio stream: a probe tells it as the file's.
+#[test]
+fn the_tags_of_an_ogg_files_sound_are_the_files() {
+    let dirs = Dirs::new();
+    let (mut helper, _) = Helper::ready();
+    let params = TranscodeParams {
+        tags: [
+            ("title".to_string(), "Morning".to_string()),
+            ("artist".to_string(), "Ann".to_string()),
+        ]
+        .into(),
+        ..TranscodeParams::default()
+    };
+    helper.encoded(&dirs, "tone.wav", Preset::VoiceOgg, params, "voice.ogg");
+    let info = helper.probed(&dirs, &dirs.output("voice.ogg"));
+    let tag = |name: &str| info.tags.get(name).map(String::as_str);
+    assert_eq!(
+        (tag("title"), tag("artist")),
+        (Some("Morning"), Some("Ann")),
+        "{:?}",
+        info.tags
+    );
+}
+
 /// A job gives back each packet it read: its memory is that of what it decodes, however long the file (400 MB of
 /// silence here, a sparse file).
 #[test]

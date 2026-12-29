@@ -54,6 +54,14 @@ pub fn info(input: &Input) -> MediaInfo {
         info.streams.push(stream_info(input, &stream));
     }
     info.tags = tags(input.metadata().iter());
+    // Ogg and Opus keep a recording's title and artist on its audio stream. A video's sound has a name of its own there
+    // ("Commentary"), which is not the file's.
+    if av::best_stream(input, media::Type::Video).is_none() {
+        let sound = av::best_stream(input, media::Type::Audio).and_then(|index| input.stream(index));
+        if let Some(sound) = sound {
+            add_tags(&mut info.tags, sound.metadata().iter());
+        }
+    }
     for chapter in input.chapters().take(MAX_CHAPTERS) {
         let base = chapter.time_base();
         let start_ms = av::ms(chapter.start(), base);
@@ -124,6 +132,9 @@ fn frame_rate(rate: Rational) -> Option<f64> {
     (fps.is_finite() && fps > 0.0 && fps <= 1000.0).then_some(fps)
 }
 
+/// What a container says of a stream itself rather than of what is heard: not a file's tags.
+const STREAM_KEYS: &[&str] = &["language", "handler_name", "vendor_id"];
+
 /// A file's tags: keys lowercase, at most [`MAX_TAGS`]; a key that is empty or too long is passed over.
 pub fn tags<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> BTreeMap<String, String> {
     let mut tags = BTreeMap::new();
@@ -139,3 +150,19 @@ pub fn tags<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> BTreeMap<Str
     }
     tags
 }
+
+/// The tags of a file's audio stream beside the container's `tags`, which win, within the same bounds.
+fn add_tags<'a>(own: &mut BTreeMap<String, String>, pairs: impl Iterator<Item = (&'a str, &'a str)>) {
+    for (key, value) in tags(pairs) {
+        if own.len() >= MAX_TAGS {
+            break;
+        }
+        if !STREAM_KEYS.contains(&key.as_str()) {
+            own.entry(key).or_insert(value);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "probe_tests.rs"]
+mod tests;

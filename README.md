@@ -146,7 +146,8 @@ those allowed, the presets it makes, and what of its limits on itself does not h
 seccomp filter, core dumps, the memory limit).
 
 - `probe`: container, duration, bit rate; each stream's codec, size, rotation (from the display matrix), frame rate,
-  sample rate, channels, bit rate, duration and language; tags, chapters, and whether there is cover art.
+  sample rate, channels, bit rate, duration and language; tags (the container's, then those of the audio stream of a file with no video, where Ogg and Opus
+  keep them), chapters, and whether there is cover art.
 - `thumbnail`: a JPEG or PNG of the frame at a time, or of the best of the first milliseconds (the keyframes and six frames
   across the window, scored by the variance of their brightness), turned upright and fitted into the box. WebP is
   answered `not_available`: the build has no WebP encoder.
