@@ -27,7 +27,7 @@ use moqui_media::proto::{
 
 use super::av;
 use super::files::JobFiles;
-use super::job::{clean, Job, JobResult};
+use super::job::{checked, clean, Job, JobResult};
 
 pub fn run(job: &mut Job, files: &JobFiles, probe: &Probe) -> JobResult<Probed> {
     job.progress(0, None);
@@ -142,7 +142,7 @@ pub fn tags<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> BTreeMap<Str
         if tags.len() >= MAX_TAGS {
             break;
         }
-        let key = key.to_lowercase();
+        let key = checked(key).to_lowercase();
         if key.is_empty() || key.len() > MAX_NAME || key.chars().any(char::is_control) {
             continue;
         }

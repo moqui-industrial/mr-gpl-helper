@@ -39,6 +39,7 @@ pub enum Coded {
     Units {
         hevc: bool,
         length: usize,
+        dolby: Dolby,
     },
     /// MPEG-1, MPEG-2, MPEG-4 part 2 and VC-1: units after start codes.
     StartCodes(StartCodes),
@@ -47,6 +48,26 @@ pub enum Coded {
     Jpeg,
     /// Nothing but the picture.
     Plain,
+}
+
+/// What an HEVC stream has of Dolby Vision in units of its own, by the record that its container keeps
+/// (`dvcC`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dolby {
+    /// How a screen maps each picture (unit 62).
+    mapping: bool,
+    /// A second picture to add to the first (unit 63).
+    second: bool,
+}
+
+/// What the units of one packet are to each other.
+#[derive(Clone, Copy, Debug, Default)]
+struct Units {
+    dolby: Dolby,
+    /// H.264: a picture in parts, whose second and third stand by themselves.
+    in_parts: bool,
+    /// HEVC: a picture that is no leading one, so none of the packet is.
+    is_trailing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +94,7 @@ impl Coded {
                     [1, _, _, _, sizes, _, _, ..] => usize::from(sizes & 3) + 1,
                     _ => 0,
                 },
+                dolby: Dolby::default(),
             },
             Id::HEVC => Coded::Units {
                 hevc: true,
@@ -81,6 +103,7 @@ impl Coded {
                 } else {
                     0
                 },
+                dolby: Dolby::default(),
             },
             Id::MPEG1VIDEO | Id::MPEG2VIDEO => Coded::StartCodes(StartCodes::Mpeg2),
             Id::MPEG4 => Coded::StartCodes(StartCodes::Mpeg4),
@@ -100,6 +123,21 @@ impl Coded {
         })
     }
 
+    /// The same with what the container's record of Dolby Vision says that the stream has.
+    pub fn with_dolby(self, record: &[u8]) -> Coded {
+        match self {
+            Coded::Units { hevc: true, length, .. } => Coded::Units {
+                hevc: true,
+                length,
+                dolby: Dolby {
+                    mapping: record.get(4) == Some(&1),
+                    second: record.get(5) == Some(&1),
+                },
+            },
+            other => other,
+        }
+    }
+
     /// Overwrites what a packet says beside its picture. Whether there was anything.
     ///
     /// # Errors
@@ -107,23 +145,25 @@ impl Coded {
     /// A packet that is not written as its codec is.
     pub fn packet(self, data: &mut [u8]) -> Scrubbed {
         match self {
-            Coded::Units { hevc, length: 0 } => {
-                let mut changed = before_start_codes(data)?;
-                for unit in after_start_codes(data) {
-                    changed |= picture_unit(&mut data[unit], hevc);
-                }
-                Ok(changed)
-            }
-            Coded::Units { hevc, length } => {
-                let mut changed = false;
-                let mut at = 0;
-                while at < data.len() {
-                    let size = data.get(at..at + length).ok_or(Unreadable)?;
-                    let size = size.iter().fold(0usize, |size, byte| (size << 8) | usize::from(*byte));
-                    let start = at + length;
-                    let unit = data.get_mut(start..start.saturating_add(size)).ok_or(Unreadable)?;
-                    changed |= picture_unit(unit, hevc);
-                    at = start + size;
+            Coded::Units { hevc, length, dolby } => {
+                let (mut changed, units) = if length == 0 {
+                    (before_start_codes(data)?, after_start_codes(data))
+                } else {
+                    (false, after_lengths(data, length)?)
+                };
+                let is_kind = |kind: fn(&[u8]) -> bool| units.iter().any(|unit| kind(&data[unit.clone()]));
+                let packet = Units {
+                    dolby,
+                    in_parts: !hevc && is_kind(|unit| unit.first().is_some_and(|first| first & 0x1f == 2)),
+                    // of the first layer
+                    is_trailing: hevc
+                        && is_kind(|unit| {
+                            matches!(unit, [first, second, ..]
+                                if first & 1 == 0 && second >> 3 == 0 && matches!(first >> 1, 0..=5 | 16..=21))
+                        }),
+                };
+                for unit in units {
+                    changed |= picture_unit(&mut data[unit], hevc, packet);
                 }
                 Ok(changed)
             }
@@ -197,7 +237,7 @@ fn hvcc(mut data: Vec<u8>) -> Result<Vec<u8>, Unreadable> {
         for _ in 0..units {
             let size = two(&data, at)?;
             at += 2;
-            picture_unit(data.get_mut(at..at + size).ok_or(Unreadable)?, true);
+            picture_unit(data.get_mut(at..at + size).ok_or(Unreadable)?, true, Units::default());
             at += size;
         }
     }
@@ -205,11 +245,10 @@ fn hvcc(mut data: Vec<u8>) -> Result<Vec<u8>, Unreadable> {
     Ok(data)
 }
 
-/// `avcC` made anew of its header and its parameter sets, and of what a high profile has behind them.
+/// `avcC` made anew of its header and its parameter sets, and of the three numbers that a high profile has behind them.
 fn avcc(data: &[u8]) -> Result<Vec<u8>, Unreadable> {
     const SETS: u8 = 7;
     const PICTURES: u8 = 8;
-    const EXTENSIONS: u8 = 13;
     let mut clean = data.get(..5).ok_or(Unreadable)?.to_vec();
     clean[4] |= 0xfc;
     let mut at = 5;
@@ -235,33 +274,15 @@ fn avcc(data: &[u8]) -> Result<Vec<u8>, Unreadable> {
     if matches!(data[1], 66 | 77 | 88) {
         return Ok(clean);
     }
-    let Some(&[chroma, luma_depth, chroma_depth, _]) = data.get(at..at + 4) else {
+    let Some(&[chroma, luma_depth, chroma_depth]) = data.get(at..at + 3) else {
         return Ok(clean);
     };
     if chroma & 0xfc != 0xfc || luma_depth & 0xf8 != 0xf8 || chroma_depth & 0xf8 != 0xf8 {
         return Ok(clean);
     }
-    let sets = clean.len();
-    clean.extend([chroma, luma_depth, chroma_depth]);
-    at += 3;
-    let mut extensions = clean;
-    let count = data[at];
-    extensions.push(count);
-    at += 1;
-    for _ in 0..count {
-        let unit = two(data, at).ok().and_then(|size| data.get(at..at + 2 + size));
-        match unit {
-            Some(unit) if unit.get(2).is_some_and(|first| first & 0x1f == EXTENSIONS) => {
-                extensions.extend_from_slice(unit);
-                at += unit.len();
-            }
-            _ => {
-                extensions.truncate(sets);
-                break;
-            }
-        }
-    }
-    Ok(extensions)
+    // and no further sets, which are of pictures that are left out
+    clean.extend([chroma, luma_depth, chroma_depth, 0]);
+    Ok(clean)
 }
 
 fn two(data: &[u8], at: usize) -> Result<usize, Unreadable> {
@@ -278,6 +299,23 @@ fn before_start_codes(data: &mut [u8]) -> Scrubbed {
         None if data.len() <= SIGN => Ok(false),
         None => Err(Unreadable),
     }
+}
+
+/// Where the units after each length of so many bytes are.
+fn after_lengths(data: &[u8], length: usize) -> Result<Vec<Range<usize>>, Unreadable> {
+    let mut units = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        let size = data.get(at..at + length).ok_or(Unreadable)?;
+        let size = size.iter().fold(0usize, |size, byte| (size << 8) | usize::from(*byte));
+        let start = at + length;
+        at = start
+            .checked_add(size)
+            .filter(|end| *end <= data.len())
+            .ok_or(Unreadable)?;
+        units.push(start..at);
+    }
+    Ok(units)
 }
 
 /// Where the units after each `00 00 01` are, without the zeros before the next.
@@ -355,15 +393,18 @@ const REGISTERED_KEPT: &[&[u8]] = &[
 const REGISTERED: usize = 4;
 
 /// A unit after its length or start code: a picture's, its parameters' and its messages' stay, and a mark as long as it is.
-fn picture_unit(unit: &mut [u8], hevc: bool) -> bool {
+fn picture_unit(unit: &mut [u8], hevc: bool, packet: Units) -> bool {
     let Some(first) = unit.first().copied() else {
         return false;
     };
     if hevc {
         match (first >> 1) & 0x3f {
             39 | 40 => return messages(unit.get_mut(2..).unwrap_or_default(), HEVC_KEPT),
-            // slices, parameters; 62 and 63 are Dolby Vision's
-            0..=9 | 16..=21 | 32..=34 | 62 | 63 => return false,
+            // slices, those of leading pictures only where the packet has no other; parameters; Dolby Vision's
+            0..=5 | 16..=21 | 32..=34 => return false,
+            6..=9 if !packet.is_trailing => return false,
+            62 if packet.dolby.mapping => return false,
+            63 if packet.dolby.second => return false,
             35 if unit.len() <= 3 => return false,
             36 | 37 if unit.len() <= 2 => return false,
             _ => {}
@@ -372,8 +413,9 @@ fn picture_unit(unit: &mut [u8], hevc: bool) -> bool {
     } else {
         match first & 0x1f {
             6 => return messages(&mut unit[1..], H264_KEPT),
-            // slices, parameters
-            1..=5 | 7 | 8 | 13 => return false,
+            // slices, parameters; without 13, which is of the pictures of 19
+            1 | 2 | 5 | 7 | 8 => return false,
+            3 | 4 if packet.in_parts => return false,
             9 if unit.len() <= 2 => return false,
             10 | 11 if unit.len() == 1 => return false,
             _ => {}

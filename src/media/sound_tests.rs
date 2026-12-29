@@ -17,9 +17,17 @@ fn frames_are_as_long_as_they_say() {
     assert_eq!(mpeg_frame(&[0xff, 0xf3, 0x80, 0]), Some(208));
     assert_eq!(mpeg_frame(&[0xff, 0xfd, 0xa4, 0]), Some(576));
     assert_eq!(adts_frame(&[0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f, 0xfc]), Some(16));
-    // 384 kbit/s at 48 kHz; E-AC-3 of 768 bytes
-    assert_eq!(ac3_frame(&[0x0b, 0x77, 0, 0, 0x1c, 0x40]), Some(1536));
-    assert_eq!(ac3_frame(&[0x0b, 0x77, 0x01, 0x7f, 0x3f, 0x86]), Some(768));
+    // 384 kbit/s at 48 kHz; E-AC-3 of 768 bytes; each with the checksum at its end
+    let summed = |head: [u8; 6], size: usize| {
+        let mut frame = vec![5; size - 2];
+        frame[..6].copy_from_slice(&head);
+        let sum = frame[2..].iter().fold(0, |sum, byte| checksum(sum, *byte));
+        [frame, sum.to_be_bytes().to_vec()].concat()
+    };
+    let ac3 = summed([0x0b, 0x77, 0, 0, 0x1c, 0x40], 1536);
+    assert_eq!(ac3_frame(&ac3), Some(1536));
+    let eac3 = summed([0x0b, 0x77, 0x01, 0x7f, 0x3f, 0x86], 768);
+    assert_eq!(ac3_frame(&eac3), Some(768));
     assert_eq!(amr_frame(&[0x3c], false), Some(32));
     let mut two = [mp3(), mp3()].concat();
     assert_eq!(Sound::Mpeg.packet(&mut two), Ok((834, false)));
@@ -49,4 +57,22 @@ fn a_wav_says_how_long_its_sound_is_or_goes_to_the_end() {
         wav(u32::MAX, b"LIST\x04\0\0\0abcdid3 \x02\0\0\0ab"),
         WavSound::Found(40)
     );
+    // chunks of any name end the sound, where its size counts them too
+    assert_eq!(wav(52, b"guan\x04\0\0\0abcd"), WavSound::Found(40));
+}
+
+#[test]
+fn amr_ends_with_its_last_frame() {
+    let frames = [&[0x3c][..], &[0x91, 2].repeat(16)[1..]].concat().repeat(3);
+    let file = [b"#!AMR\n", &frames[..]].concat();
+    let len = file.len() as u64;
+    assert_eq!(amr_sound(&mut Cursor::new(file), len).unwrap(), Some(96));
+    assert_eq!(amr_sound(&mut Cursor::new(b"RIFF....WAVE"), 12).unwrap(), None);
+}
+
+#[test]
+fn a_frame_of_aac_is_followed_by_another_or_the_end() {
+    let frame = |fill: u8| [&[0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f, 0xfc][..], &[fill; 9]].concat();
+    let followed = Followed::read(&mut Cursor::new([frame(1), frame(2)].concat())).unwrap();
+    assert!(followed.has(&frame(1)) && followed.has(&frame(2)) && !followed.has(&frame(3)));
 }

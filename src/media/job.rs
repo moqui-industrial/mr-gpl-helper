@@ -76,8 +76,17 @@ pub type JobResult<T> = Result<T, JobError>;
 
 /// `text` with every control character a space, cut to at most `max` bytes on a character boundary.
 pub fn clean(text: &str, max: usize) -> String {
-    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let text: String = checked(text)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     crate::log::cut(&text, max)
+}
+
+/// A file's own words as text. `ffmpeg-next` hands them on as a `str` without looking whether they are UTF-8, and one that is
+/// not may be read only as bytes.
+pub fn checked(text: &str) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(text.as_bytes())
 }
 
 /// A running job: its id, its cancel flag, and where its progress goes.

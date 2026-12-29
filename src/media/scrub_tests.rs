@@ -76,6 +76,27 @@ fn a_stream_has_its_parameters_and_its_pictures() {
     assert_eq!(coded.packet(&mut packet), Ok(false));
 }
 
+/// Units that only some streams have stay in those.
+#[test]
+fn a_unit_that_the_stream_needs_stays() {
+    let parts = [unit(&[0x62, 1, 2]), unit(&[0x63, 3, 4]), unit(&[0x64, 5, 6])].concat();
+    let mut packet = parts.clone();
+    assert_eq!(Coded::of(Id::H264, AVCC).unwrap().packet(&mut packet), Ok(false));
+    assert_eq!(packet, parts);
+
+    let mut private = vec![1; 21];
+    private.extend([3, 0]);
+    let coded = Coded::of(Id::HEVC, &private).unwrap();
+    let mapping = unit(&[62 << 1, 1, 7, 8]);
+    let mut packet = [unit(&[1 << 1, 1, 9]), mapping.clone()].concat();
+    let dolby = coded.with_dolby(&[1, 0, 16, 9, 1, 0]);
+    assert_eq!(dolby.packet(&mut packet), Ok(false));
+    assert!(packet.ends_with(&mapping));
+    assert_eq!(coded.packet(&mut packet), Ok(true), "no stream of Dolby Vision");
+    // a leading picture by itself
+    assert_eq!(coded.packet(&mut unit(&[9 << 1, 1, 9])), Ok(false));
+}
+
 /// An encoder's words in the private data of an HEVC stream, beside its parameter sets.
 #[test]
 fn hevc_private_data_loses_its_words() {

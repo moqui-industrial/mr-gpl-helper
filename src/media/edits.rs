@@ -40,11 +40,16 @@ const MOST_BOXES: usize = 100_000;
 ///
 /// # Errors
 ///
-/// The file cannot be read, or its lists are not what they are to be.
+/// The file cannot be read, or its lists are not what they are to be; [`io::ErrorKind::Unsupported`] for an old QuickTime file whose index
+/// is compressed.
 pub fn shown(file: &mut (impl Read + Seek), len: u64) -> io::Result<Vec<Shown>> {
     let Some(moov) = first(file, 0..len, b"moov")? else {
         return Ok(Vec::new());
     };
+    // an index that is compressed is not read here, and FFmpeg reads it
+    if first(file, moov.clone(), b"cmov")?.is_some() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     let scale = match first(file, moov.clone(), b"mvhd")? {
         Some(header) => scale_of(file, header.start)?,
         None => return Ok(Vec::new()),

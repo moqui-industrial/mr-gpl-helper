@@ -14,15 +14,20 @@
 //! What of a packet of sound is sound, for a copy without metadata ([`super::strip`]). Tags of a sound file lie between
 //! its frames and after the last, and FFmpeg hands some of them on as a part of a packet.
 //!
-//! - **A codec whose frames tell their own length** (MP3, AAC with ADTS headers, FLAC by its checksum, AC-3, AMR) is held to
-//!   it: what is no whole frame is left out.
+//! - **A codec whose frames tell their own length** (MP3, AAC with ADTS headers, AMR) is held to it: what is no whole frame is left
+//!   out, and a frame with a tag in it. In a file of nothing but frames ([`is_bare`]) one that no other follows at once goes too: a frame that was cut
+//!   off counts what comes after it as its own. For AAC that is read from the file itself ([`Followed`]). FLAC, AC-3 and E-AC-3 have a checksum at
+//!   their end, which says that they are whole.
 //! - **One whose frames do not** (Opus, Vorbis, ALAC, AAC in MP4, WMA, PCM) is in containers alone that say where each packet
 //!   ends. The packet is taken as the container has it; padding that Opus marks as such is zeroed. A WAV that does not say how
-//!   long its sound is ends where the chunks after it begin ([`wav_sound`]).
+//!   long its sound is, or says it wrong, ends where the chunks after it begin ([`wav_sound`]). The pages of Ogg have a checksum, which FFmpeg holds
+//!   them to.
 //! - **A codec not listed is not copied** ([`Sound::of`]).
 //!
 //! The finished copy is read by the same functions, which find nothing to take out of it.
 
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 
 use ffmpeg_next::codec::Id;
@@ -89,11 +94,41 @@ impl Sound {
             Sound::Vorbis => data.first().map_or(0, |first| usize::from(first & 1 == 0) * data.len()),
             Sound::Held => data.len(),
         };
-        if kept == 0 {
+        let is_cut = match self {
+            Sound::Mpeg | Sound::Aac { .. } => holds_tag(&data[..kept]),
+            Sound::Amr { .. } => holds_tag(&data[..kept]) || has_letters(&data[..kept]),
+            _ => false,
+        };
+        if kept == 0 || is_cut {
             return Err(Unreadable);
         }
         Ok((kept, false))
     }
+
+    /// Whether nothing after this packet is told to be sound: a frame of AMR begins with one byte, as many a letter is.
+    pub fn is_over(self, data: &[u8]) -> bool {
+        matches!(self, Sound::Amr { wide } if amr_frame(data, wide).is_none())
+    }
+}
+
+/// Whether FFmpeg reads a file of this demuxer frame after frame, with nothing of a container between them, and says rightly
+/// where each is.
+pub fn is_bare(demuxer: &str) -> bool {
+    matches!(demuxer, "mp3" | "amr" | "amrnb" | "amrwb")
+}
+
+/// Whether twelve bytes one after another are letters, digits or signs, and not one or two again and again, which sound hardly
+/// ever has.
+fn has_letters(frame: &[u8]) -> bool {
+    frame.windows(12).any(|part| {
+        part.iter().all(|byte| matches!(byte, b' '..=b'~')) && part.iter().collect::<HashSet<_>>().len() > 3
+    })
+}
+
+/// Whether the last frame of a file is sound as far as can be told. No frame after it says that it was not cut off and ends
+/// with a part of a text by chance, so one with letters is none, but for the name that an encoder fills its frames with.
+pub fn is_last(frame: &[u8]) -> bool {
+    !has_letters(frame) || frame.windows(4).any(|four| four == b"LAME" || four == b"Lavc")
 }
 
 /// PCM and ADPCM.
@@ -163,6 +198,54 @@ fn adts_frame(data: &[u8]) -> Option<usize> {
     (size > 7).then_some(size)
 }
 
+/// The frames of a file of AAC with ADTS headers that end where another begins, or the file. FFmpeg goes on after a frame at
+/// the next header it finds, and does not say that it passed something over: its positions leave that out.
+pub struct Followed(HashSet<u64>);
+
+impl Followed {
+    /// # Errors
+    ///
+    /// The file cannot be read.
+    pub fn read(file: &mut impl Read) -> io::Result<Followed> {
+        // the size of a frame has 13 bits, and a header after it 7 bytes
+        const NEED: usize = (1 << 13) + 7;
+        const PART: usize = 1 << 18;
+        let mut found = HashSet::new();
+        let mut data = Vec::new();
+        let mut at = 0;
+        let mut is_all = false;
+        loop {
+            if !is_all && data.len() - at < NEED {
+                data.drain(..at);
+                at = 0;
+                is_all = file.by_ref().take(PART as u64).read_to_end(&mut data)? < PART;
+            }
+            let rest = &data[at..];
+            if rest.is_empty() {
+                return Ok(Followed(found));
+            }
+            let whole = adts_frame(rest).filter(|size| {
+                rest.len() == *size && is_last(rest)
+                    || rest.get(*size..).is_some_and(|after| adts_frame(after).is_some())
+            });
+            if let Some(size) = whole {
+                found.insert(Followed::name(&rest[..size]));
+            }
+            at += whole.unwrap_or(1);
+        }
+    }
+
+    pub fn has(&self, frame: &[u8]) -> bool {
+        self.0.contains(&Followed::name(frame))
+    }
+
+    fn name(frame: &[u8]) -> u64 {
+        let mut name = DefaultHasher::new();
+        frame.hash(&mut name);
+        name.finish()
+    }
+}
+
 fn ac3_frame(data: &[u8]) -> Option<usize> {
     const KBPS: [usize; 19] = [
         32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
@@ -184,7 +267,9 @@ fn ac3_frame(data: &[u8]) -> Option<usize> {
         11..=16 => (usize::from(header[2] & 7) << 8 | usize::from(header[3])) + 1,
         _ => return None,
     };
-    Some(words * 2)
+    // all but the two bytes it begins with are under the checksum at its end
+    let frame = data.get(..words * 2)?;
+    (frame[2..].iter().fold(0, |sum, byte| checksum(sum, *byte)) == 0).then_some(frame.len())
 }
 
 fn amr_frame(data: &[u8], wide: bool) -> Option<usize> {
@@ -203,8 +288,8 @@ fn amr_frame(data: &[u8], wide: bool) -> Option<usize> {
     sizes.get(kind).copied()
 }
 
-/// The length of the FLAC frame that a packet is, or begins with where tags follow: its checksum ends it.
-fn flac_frame(data: &[u8]) -> usize {
+/// The checksum of FLAC and AC-3 (CRC-16, 0x8005) as one byte goes on from `sum`; 0 after bytes that end in their own.
+fn checksum(sum: u16, byte: u8) -> u16 {
     const TABLE: [u16; 256] = {
         let mut table = [0u16; 256];
         let mut at = 0;
@@ -220,6 +305,11 @@ fn flac_frame(data: &[u8]) -> usize {
         }
         table
     };
+    sum << 8 ^ TABLE[usize::from((sum >> 8) as u8 ^ byte)]
+}
+
+/// The length of the FLAC frame that a packet is, or begins with where tags follow: its checksum ends it.
+fn flac_frame(data: &[u8]) -> usize {
     const TAGS: [&[u8]; 3] = [b"TAG", b"APETAGEX", b"ID3"];
     if data.len() < 8 || data[0] != 0xff || data[1] & 0xfe != 0xf8 {
         return 0;
@@ -229,7 +319,7 @@ fn flac_frame(data: &[u8]) -> usize {
         if sum == 0 && at > 0 && TAGS.iter().any(|tag| data[at..].starts_with(tag)) {
             return at;
         }
-        sum = sum << 8 ^ TABLE[usize::from((sum >> 8) as u8 ^ byte)];
+        sum = checksum(sum, *byte);
     }
     if sum == 0 {
         data.len()
@@ -296,9 +386,9 @@ pub fn private_data(id: Id, data: &[u8]) -> Result<Option<Vec<u8>>, Unreadable> 
     Ok((clean.len() != data.len()).then(|| clean.to_vec()))
 }
 
-/// The most of a WAV without a length that is looked through for the end of its sound.
+/// How much of the end of a WAV is looked through for chunks after its sound.
 const WAV_MOST: u64 = 64 * 1024 * 1024;
-/// Chunks that have words, and may come after the sound.
+/// Chunks that have words, by which one that is broken off is known.
 const WAV_WORDS: [&[u8; 4]; 9] = [
     b"LIST", b"id3 ", b"ID3 ", b"bext", b"iXML", b"axml", b"_PMX", b"cue ", b"DISP",
 ];
@@ -349,41 +439,37 @@ pub fn wav_sound(file: &mut (impl Read + Seek), len: u64) -> io::Result<WavSound
         at += 8 + u64::from(size) + u64::from(size & 1);
     };
     let there = len.saturating_sub(from);
-    if size != 0 && size != u64::from(u32::MAX) && size <= there || there == 0 {
+    if there == 0 {
         return Ok(WavSound::Said);
     }
-    if there > WAV_MOST {
-        return Ok(WavSound::Unknown);
-    }
-    let mut sound = Vec::new();
-    file.seek(SeekFrom::Start(from))?;
-    file.take(there).read_to_end(&mut sound)?;
-    Ok(match words_after(&sound) {
-        Some(end) if ends_in_chunks(&sound[end..]) => WavSound::Found(end as u64),
-        Some(_) => WavSound::Unknown,
-        None if has_tag(&sound) => WavSound::Unknown,
-        None => WavSound::Found(there),
+    // the size may be wrong, and count chunks as sound
+    let said = (size != 0 && size != u64::from(u32::MAX) && size <= there).then_some(size);
+    let before = there.saturating_sub(WAV_MOST);
+    let mut last = Vec::new();
+    file.seek(SeekFrom::Start(from + before))?;
+    file.take(there - before).read_to_end(&mut last)?;
+    let chunks = (0..last.len().saturating_sub(7)).find(|at| ends_in_chunks(&last[*at..]));
+    let chunks = chunks.map(|at| before + at as u64);
+    Ok(match (said, chunks) {
+        (Some(size), Some(chunks)) if chunks < size => WavSound::Found(chunks),
+        (Some(_), _) => WavSound::Said,
+        (None, Some(chunks)) => WavSound::Found(chunks),
+        (None, None) if before > 0 || has_words(&last) => WavSound::Unknown,
+        (None, None) => WavSound::Found(there),
     })
 }
 
-/// Where the first chunk that may have words is.
-fn words_after(sound: &[u8]) -> Option<usize> {
-    let is_words = |four: &[u8]| WAV_WORDS.iter().any(|known| four == &known[..]);
-    let starts = || (0..sound.len().saturating_sub(7)).filter(|at| is_words(&sound[*at..at + 4]));
-    // of sound that looks like one, the one that is
-    starts()
-        .find(|at| ends_in_chunks(&sound[*at..]))
-        .or_else(|| starts().next())
-}
-
-/// Whether chunk after chunk ends where the file does.
+/// Whether chunk after chunk ends where the file does, whatever their names are.
 fn ends_in_chunks(mut rest: &[u8]) -> bool {
     while rest.len() > 1 {
-        let Some(size) = rest.get(4..8) else { return false };
-        let size = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
-        let Some(after) = rest.get(size.saturating_add(8)..) else {
+        let Some((head, body)) = rest.split_at_checked(8) else {
             return false;
         };
+        if !head[..4].iter().all(|byte| matches!(byte, b' '..=b'~')) {
+            return false;
+        }
+        let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        let Some(after) = body.get(size..) else { return false };
         rest = if size % 2 == 1 {
             after.get(1..).unwrap_or_default()
         } else {
@@ -391,6 +477,73 @@ fn ends_in_chunks(mut rest: &[u8]) -> bool {
         };
     }
     true
+}
+
+/// Whether a chunk of words that is broken off, or a tag of another kind of file, is in it.
+fn has_words(sound: &[u8]) -> bool {
+    has_tag(sound)
+        || sound
+            .windows(4)
+            .any(|four| WAV_WORDS.iter().any(|known| four == &known[..]))
+}
+
+/// How many bytes of a raw file of AMR are frames, by its end; none for another file. A frame begins with one byte that
+/// says its size, as many a letter does, so the end of the frames cannot be told by them: what may be text there, or a tag,
+/// is none, and a few frames with it that look so.
+///
+/// # Errors
+///
+/// The file cannot be read.
+pub fn amr_sound(file: &mut (impl Read + Seek), len: u64) -> io::Result<Option<u64>> {
+    const MOST: u64 = 1024 * 1024;
+    const LEAST: usize = 8;
+    let mut head = Vec::new();
+    file.by_ref().take(9).read_to_end(&mut head)?;
+    let from = if head.starts_with(b"#!AMR-WB\n") {
+        9
+    } else if head.starts_with(b"#!AMR\n") {
+        6
+    } else {
+        return Ok(None);
+    };
+    let there = len.saturating_sub(from);
+    let before = there.saturating_sub(MOST);
+    let mut last = Vec::new();
+    file.seek(SeekFrom::Start(from + before))?;
+    file.take(there - before).read_to_end(&mut last)?;
+    let mut end = (0..last.len()).find(|at| is_tag(&last[*at..])).unwrap_or(last.len());
+    if last.len() >= 128 && last[last.len() - 128..].starts_with(b"TAG") {
+        end = end.min(last.len() - 128);
+    }
+    let text = last[..end].iter().rev().take_while(|byte| is_text(**byte)).count();
+    if text >= LEAST {
+        end -= text;
+    }
+    Ok(Some(before + end as u64))
+}
+
+/// A byte that a text may have, in whatever letters.
+fn is_text(byte: u8) -> bool {
+    matches!(byte, 0 | b'\t' | b'\n' | b'\r' | b' '..)
+}
+
+/// Whether a tag begins here that tells itself: ID3v2 by its version and its flags, or APE.
+fn is_tag(data: &[u8]) -> bool {
+    data.starts_with(b"APETAGEX")
+        || data.starts_with(b"ID3")
+            && data.get(3).is_none_or(|version| (2..=4).contains(version))
+            && data.get(4).is_none_or(|revision| *revision != 0xff)
+            && data.get(5).is_none_or(|flags| flags & 0x0f == 0)
+}
+
+/// Whether a frame has a tag in it: it was cut off, and its length counts what came after it. `TAG` is three bytes, which sound
+/// may have too, so its words are looked at.
+fn holds_tag(frame: &[u8]) -> bool {
+    (0..frame.len()).any(|at| {
+        let rest = &frame[at..];
+        // the last two bytes of 128 are numbers
+        is_tag(rest) || rest.starts_with(b"TAG") && rest[3..].iter().take(122).all(|byte| is_text(*byte))
+    })
 }
 
 /// Whether tags of MP3 files end it, or one that is in none.

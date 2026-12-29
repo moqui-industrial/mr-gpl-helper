@@ -50,3 +50,11 @@ fn an_edit_list_says_what_is_shown() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn a_compressed_index_is_not_read() {
+    let file = part(b"moov", &part(b"cmov", &[0; 8]));
+    let len = file.len() as u64;
+    let err = shown(&mut Cursor::new(file), len).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+}
