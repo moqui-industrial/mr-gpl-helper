@@ -167,8 +167,9 @@ seccomp filter, core dumps, the memory limit).
 - `strip` (protocol 4, `src/media/strip.rs`): a video or sound file copied without its metadata: the streams as they are, into MP4,
   M4A, WebM, Matroska, Ogg, WAV or MP3. Of what the file says only its turn, color, languages and the times of its chapters go
   along, and of music the title, artist, album and track. Streams of data, subtitles, attachments and covers are left out, and what a
-  camera wrote inside the picture's own data is overwritten (`src/media/scrub.rs`). A video codec that is not looked into
-  is `unsupported`. The copy is read again to its end before the job answers.
+  camera wrote inside the picture's own data is overwritten (`src/media/scrub.rs`, by a list of what is kept). Sound is held to
+  its codec's frames, so that tags between them stay behind (`src/media/sound.rs`). What a trimmed film does not show stays hidden, or is
+  left out (`src/media/edits.rs`). A codec that is not looked into is `unsupported`. The copy is read again to its end before the job answers.
 - `compose`: a call recording laid out into one video (`web-video`) or its sound alone (`web-audio`): each period's
   cameras in a grid, or a screen share large with the cameras in a strip, the server's name PNG under each picture and
   the person's card PNG wherever they have no picture, never made-up frames; each frame placed at its segment's

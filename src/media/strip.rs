@@ -21,7 +21,9 @@
 //!   covers are left behind.
 //! - **The words of a sound file** are kept only of one that names an artist or an album. The title alone is a recorder's,
 //!   which names a recording by the place.
-//! - **What a camera writes inside the coded picture** is overwritten ([`super::scrub`]).
+//! - **What a camera writes inside the coded picture** is overwritten ([`super::scrub`]), and what a file has between its frames
+//!   of sound is left out ([`super::sound`]). What FFmpeg hands on beside a packet goes, but for how much of its sound is silence.
+//! - **What a trimmed film does not show** is not shown by the copy either ([`super::edits`], [`Copied::turn`]).
 //! - **Read again.** The finished file is opened and read to its end by the same rules before the job answers. One that
 //!   says more than it may, or is not what was copied, is removed.
 //!
@@ -29,7 +31,10 @@
 //! source is read in windows. A film of several GB takes the time of reading and writing it, and no more memory.
 
 use std::fs;
+use std::io::Seek;
+use std::sync::atomic::Ordering;
 
+use ff::codec::packet::side_data::{SideData, Type as Beside};
 use ff::format::context::{Input, Output, StreamIo};
 use ff::format::stream::Disposition;
 use ff::{codec, encoder, format, media, Dictionary, Packet, Rational};
@@ -37,10 +42,12 @@ use ffmpeg_next as ff;
 use moqui_media::proto::{Encoded, Strip};
 
 use super::av;
+use super::edits;
 use super::files::{InputFile, JobFiles};
 use super::job::{Job, JobError, JobResult};
 use super::probe;
-use super::scrub::{self, Coded};
+use super::scrub::{self, Coded, Unreadable};
+use super::sound::{self, Sound, WavSound};
 use super::transcode::shared_start_us;
 
 /// The tags of music that stay.
@@ -49,6 +56,14 @@ const TAGS: &[&str] = &["title", "artist", "album", "track"];
 const MUSIC: &[&str] = &["artist", "album"];
 /// Packets that are not what their codec says are left out; more than one in this many, and the file is damaged.
 const DAMAGED: u64 = 100;
+/// Pictures that are decoded in another order than they are shown are at most so many apart.
+const REORDERED: usize = 32;
+/// Sound before the start of a trimmed film that goes along, hidden: what a decoder begins with.
+const LEAD_US: i64 = 100_000;
+/// A packet so much before the one before it begins the file's times anew.
+const ANEW_MS: u64 = 1000;
+/// Packets of the copy that need not be read again: those of sound before its start.
+const FEW: u64 = 8;
 /// How far the end of the copy, read again, may be from the end that was written.
 const END_MARGIN_MS: u64 = 1000;
 
@@ -96,17 +111,15 @@ const MP3: Container = Container {
 fn containers(name: &str) -> &'static [(Container, bool)] {
     let is = |known: &str| name.split(',').any(|part| part == known);
     if is("matroska") || is("webm") {
-        &[(WEBM, false), (MATROSKA, false)]
+        &[(WEBM, false), (MATROSKA, false), (MATROSKA, true)]
     } else if is("ogg") {
-        &[(OGG, false), (MATROSKA, false)]
+        &[(OGG, false), (MATROSKA, false), (MATROSKA, true)]
     } else if is("wav") {
-        &[(WAV, false), (MATROSKA, false)]
+        &[(WAV, false), (MATROSKA, false), (MATROSKA, true)]
     } else if is("mp3") {
-        &[(MP3, false)]
-    } else if is("mpegts") {
-        &[(MP4, false), (MP4, true), (MATROSKA, false)]
+        &[(MP3, false), (MP4, false)]
     } else {
-        &[(MP4, false), (MATROSKA, false)]
+        &[(MP4, false), (MP4, true), (MATROSKA, false), (MATROSKA, true)]
     }
 }
 
@@ -123,7 +136,7 @@ fn renamed(stream: &Copied) -> Option<codec::Parameters> {
     parameters.set_id(stream.parameters.id());
     let mut plain = codec::context::Context::from_parameters(parameters).ok()?;
     plain.set_extradata(private);
-    if stream.coded.is_some() {
+    if stream.is_video() {
         let from = context.decoder().video().ok()?;
         let mut to = plain.encoder().video().ok()?;
         to.set_width(from.width());
@@ -145,12 +158,57 @@ fn renamed(stream: &Copied) -> Option<codec::Parameters> {
     }
 }
 
+/// How the packets of a stream are held to what they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Picture(Coded),
+    Sound(Sound),
+}
+
+impl Kind {
+    fn of(id: codec::Id, private: &[u8], is_video: bool) -> Option<Kind> {
+        if is_video {
+            Coded::of(id, private).map(Kind::Picture)
+        } else {
+            Sound::of(id, private).map(Kind::Sound)
+        }
+    }
+
+    /// How much of a packet stays, from its start, and whether some of that was overwritten.
+    fn packet(self, data: &mut [u8]) -> Result<(usize, bool), Unreadable> {
+        match self {
+            Kind::Picture(coded) => coded.packet(data).map(|changed| (data.len(), changed)),
+            Kind::Sound(sound) => sound.packet(data),
+        }
+    }
+}
+
+/// What becomes of a packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Write,
+    /// It is before the start of a trimmed film, and what is shown is decoded by it.
+    Lead,
+    Hold,
+    Leave,
+}
+
 /// A stream that is copied.
 struct Copied {
     index: usize,
-    /// How its pictures are written; none for sound.
-    coded: Option<Coded>,
+    kind: Kind,
+    id: codec::Id,
     codec: String,
+    /// The private data of its codec, as the copy has it.
+    private: Vec<u8>,
+    /// From when to when a trimmed file shows it, in its time base.
+    shown: Option<(i64, i64)>,
+    /// Pictures after that end, which one that is shown may yet need.
+    held: Vec<Packet>,
+    has_ended: bool,
+    leads: u64,
+    /// How many bytes are yet sound, where the packets do not say it themselves: of a WAV without a length.
+    room: Option<u64>,
     parameters: codec::Parameters,
     time_base: Rational,
     frame_rate: Rational,
@@ -167,6 +225,98 @@ struct Copied {
     end_ms: u64,
 }
 
+impl Copied {
+    fn is_video(&self) -> bool {
+        matches!(self.kind, Kind::Picture(_))
+    }
+
+    /// The packet with nothing but its picture or sound; none if it is not what its codec says.
+    fn clean(&mut self, mut packet: Packet) -> JobResult<Option<Packet>> {
+        let mut is_bare = true;
+        for beside in packet.side_data() {
+            match beside.kind() {
+                Beside::SkipSamples => {}
+                Beside::NewExtraData => {
+                    let new = beside.data();
+                    let clean = scrub::private_data(self.id, new);
+                    if !clean.is_ok_and(|clean| clean.as_deref().unwrap_or(new) == self.private) {
+                        return Err(JobError::Unsupported("a stream changes how it is coded".to_string()));
+                    }
+                    is_bare = false;
+                }
+                _ => is_bare = false,
+            }
+        }
+        if !is_bare {
+            packet = bare(&packet);
+        }
+        let Some(data) = packet.data_mut() else { return Ok(None) };
+        let size = data.len();
+        let Ok((mut kept, _)) = self.kind.packet(data) else {
+            // a frame of AMR begins with one byte that says its size, as many a letter does: after the first that is none,
+            // nothing is told to be one
+            if matches!(self.kind, Kind::Sound(Sound::Amr { .. })) {
+                self.room = Some(0);
+            }
+            return Ok(None);
+        };
+        if let Some(room) = &mut self.room {
+            kept = kept.min(usize::try_from(*room).unwrap_or(usize::MAX));
+            *room -= kept as u64;
+        }
+        if kept < size {
+            packet.shrink(kept);
+        }
+        Ok((kept > 0).then_some(packet))
+    }
+
+    /// What becomes of a packet of a trimmed file. FFmpeg gives those before the start from the last picture that can be
+    /// decoded by itself, and some after the end.
+    fn turn(&mut self, packet: &Packet) -> Turn {
+        let (Some((start, end)), Some(at)) = (self.shown, packet.pts().or(packet.dts())) else {
+            return Turn::Write;
+        };
+        if !self.is_video() {
+            let lead = av::rescale(LEAD_US, Rational::new(1, 1_000_000), self.time_base);
+            return if at >= end || at.saturating_add(packet.duration()) < start.saturating_sub(lead) {
+                Turn::Leave
+            } else {
+                Turn::Write
+            };
+        }
+        if self.has_ended {
+            return Turn::Leave;
+        }
+        // a rounded one of the film's units
+        if at < start.saturating_sub(1) {
+            return Turn::Lead;
+        }
+        if at >= end {
+            if self.held.len() == REORDERED {
+                self.held.clear();
+                self.has_ended = true;
+                return Turn::Leave;
+            }
+            return Turn::Hold;
+        }
+        // which needs none before it
+        if packet.is_key() {
+            self.held.clear();
+        }
+        Turn::Write
+    }
+}
+
+/// A packet anew, without what FFmpeg has beside it.
+fn bare(packet: &Packet) -> Packet {
+    let mut new = Packet::copy(packet.data().unwrap_or_default());
+    new.set_pts(packet.pts());
+    new.set_dts(packet.dts());
+    new.set_duration(packet.duration());
+    new.set_flags(packet.flags());
+    new
+}
+
 /// What a file says that the copy says too.
 struct Kept {
     tags: Vec<(String, String)>,
@@ -177,8 +327,34 @@ struct Kept {
 
 pub fn run(job: &mut Job, files: &JobFiles, request: &Strip) -> JobResult<Encoded> {
     job.progress(0, None);
+    // before FFmpeg opens it: a source in windows has one reader at a time
+    let mut file = files.open_input(&request.input, job.cancel_flag())?;
+    let len = file.len();
+    let flag = job.cancel_flag();
+    let unread = |_| {
+        if flag.load(Ordering::Relaxed) {
+            JobError::Cancelled
+        } else {
+            JobError::BadInput("the input cannot be read".to_string())
+        }
+    };
+    let shown = edits::shown(&mut file, len).map_err(unread)?;
+    file.rewind().map_err(unread)?;
+    let room = match sound::wav_sound(&mut file, len).map_err(unread)? {
+        WavSound::Said => None,
+        WavSound::Found(bytes) => Some(bytes),
+        WavSound::Unknown => {
+            return Err(JobError::Unsupported(
+                "where the sound of the file ends is not known".to_string(),
+            ))
+        }
+    };
+    drop(file);
     let mut input = open(job, files.open_input(&request.input, job.cancel_flag())?)?;
-    let mut streams = select(&input)?;
+    let mut streams = select(&input, &shown)?;
+    for stream in &mut streams {
+        stream.room = room.filter(|_| input.format().name() == "wav");
+    }
     let kept = kept(&input, &streams);
     let total_ms = av::duration_ms(&input);
 
@@ -196,7 +372,7 @@ pub fn run(job: &mut Job, files: &JobFiles, request: &Strip) -> JobResult<Encode
                 continue;
             }
         };
-        copy(job, &mut input, &mut octx, &mut streams, total_ms)?;
+        copy(job, &mut input, &mut octx, container, &mut streams, total_ms)?;
         octx.write_trailer()
             .map_err(|err| job.ff(JobError::Internal, "the muxer's trailer", err))?;
         drop(octx);
@@ -208,8 +384,8 @@ pub fn run(job: &mut Job, files: &JobFiles, request: &Strip) -> JobResult<Encode
             }
             return Err(err);
         }
-        let video = streams.iter().find(|stream| stream.coded.is_some());
-        let sound = streams.iter().find(|stream| stream.coded.is_none());
+        let video = streams.iter().find(|stream| stream.is_video());
+        let sound = streams.iter().find(|stream| !stream.is_video());
         return Ok(Encoded {
             job: job.id,
             output: request.output.clone(),
@@ -262,7 +438,7 @@ impl AsRef<codec::Context> for Changed {
 }
 
 /// The best video stream and every stream of sound that FFmpeg knows, their private data without words.
-fn select(input: &Input) -> JobResult<Vec<Copied>> {
+fn select(input: &Input, shown: &[edits::Shown]) -> JobResult<Vec<Copied>> {
     let video = av::best_stream(input, media::Type::Video);
     let start = start_us(input);
     let mut streams = Vec::new();
@@ -276,30 +452,45 @@ fn select(input: &Input) -> JobResult<Vec<Copied>> {
         let name = id.name().to_string();
         let mut context = codec::context::Context::from_parameters(parameters.clone())
             .map_err(|err| JobError::BadInput(format!("a stream's parameters: {err}")))?;
-        let private = context.extradata().unwrap_or_default().to_vec();
-        let coded = if is_video {
-            let coded = Coded::of(id, &private);
-            Some(coded.ok_or_else(|| JobError::Unsupported(format!("{name} is not looked into for metadata")))?)
-        } else {
-            None
-        };
-        if !private.is_empty() {
-            let clean = scrub::private_data(id, &private)
-                .map_err(|_| JobError::BadInput("a stream's private data is not its codec's".to_string()))?;
-            if let Some(clean) = clean {
-                context.set_extradata(Some(clean));
-                parameters = codec::Parameters::from(Changed(context));
-            }
+        let mut private = context.extradata().unwrap_or_default().to_vec();
+        let kind = Kind::of(id, &private, is_video)
+            .ok_or_else(|| JobError::Unsupported(format!("{name} is not looked into for metadata")))?;
+        let clean = scrub::private_data(id, &private)
+            .map_err(|_| JobError::Unsupported("a stream's private data is not its codec's alone".to_string()))?;
+        if let Some(clean) = clean {
+            context.set_extradata(Some(&clean));
+            parameters = codec::Parameters::from(Changed(context));
+            private = clean;
+        }
+        let shown = shown
+            .iter()
+            .find(|shown| i64::from(shown.track) == i64::from(stream.id()));
+        if shown.is_some_and(|shown| shown.pieces > 1) {
+            return Err(JobError::Unsupported(
+                "the film is made of several pieces of what the file has".to_string(),
+            ));
         }
         streams.push(Copied {
             index: stream.index(),
-            coded,
+            kind,
+            id,
             codec: name,
+            private,
+            shown: shown.map(|shown| {
+                let film = Rational::new(1, i32::try_from(shown.scale).unwrap_or(0));
+                let at = |time: u64| av::rescale(i64::try_from(time).unwrap_or(i64::MAX), film, stream.time_base());
+                (at(shown.start), shown.end.map_or(i64::MAX, at))
+            }),
+            held: Vec::new(),
+            has_ended: false,
+            leads: 0,
+            room: None,
             parameters,
             time_base: stream.time_base(),
             frame_rate: stream.avg_frame_rate(),
             language: language(&stream),
-            says_more: stream.side_data().next().is_some(),
+            // the bit rates of its coder are nothing that is lost
+            says_more: stream.side_data().any(|beside| beside.kind() != Beside::CBPProperties),
             shift: av::rescale(start, Rational::new(1, 1_000_000), stream.time_base()),
             out_time_base: stream.time_base(),
             last_dts: None,
@@ -325,7 +516,7 @@ fn language(stream: &format::stream::Stream) -> Option<String> {
 }
 
 fn kept(input: &Input, streams: &[Copied]) -> Kept {
-    let video = streams.iter().find(|stream| stream.coded.is_some());
+    let video = streams.iter().find(|stream| stream.is_video());
     let mut tags = Vec::new();
     if video.is_none() {
         let said = probe::info(input).tags;
@@ -398,7 +589,7 @@ fn header(
             .map_err(|err| JobError::Internal(format!("the muxer's stream: {err}")))?;
         out.set_parameters(parameters);
         out.set_time_base(stream.time_base);
-        if stream.coded.is_some() {
+        if stream.is_video() {
             out.set_avg_frame_rate(stream.frame_rate);
         }
         if let Some(language) = &stream.language {
@@ -437,6 +628,7 @@ fn copy(
     job: &mut Job,
     input: &mut Input,
     octx: &mut Output,
+    container: &Container,
     streams: &mut [Copied],
     total_ms: Option<u64>,
 ) -> JobResult<()> {
@@ -460,30 +652,40 @@ fn copy(
         let Some((to, stream)) = streams.iter_mut().enumerate().find(|(_, stream)| stream.index == from) else {
             continue;
         };
-        if let Some(coded) = stream.coded {
-            if packet.data_mut().is_some_and(|data| coded.packet(data).is_err()) {
-                stream.left_out += 1;
-                continue;
+        let Some(cleaned) = stream.clean(std::mem::replace(&mut packet, Packet::empty()))? else {
+            stream.left_out += 1;
+            continue;
+        };
+        match stream.turn(&cleaned) {
+            Turn::Write => {
+                for held in std::mem::take(&mut stream.held) {
+                    write(job, octx, stream, to, held)?;
+                }
+                write(job, octx, stream, to, cleaned)?;
             }
+            Turn::Lead if container.muxer != MP4.muxer => {
+                return Err(JobError::Unsupported(
+                    "what was cut away before the start cannot be hidden in the copy's container".to_string(),
+                ));
+            }
+            Turn::Lead => {
+                stream.leads += 1;
+                write(job, octx, stream, to, cleaned)?;
+            }
+            Turn::Hold => stream.held.push(cleaned),
+            Turn::Leave => {}
         }
-        times(stream, &mut packet);
-        stream.packets += 1;
-        let end = packet
-            .pts()
-            .or(packet.dts())
-            .unwrap_or(0)
-            .saturating_add(packet.duration());
-        stream.end_ms = stream.end_ms.max(av::ms(end, stream.out_time_base));
         job.progress(stream.end_ms, total_ms);
-        packet.set_stream(to);
-        packet.set_position(-1);
-        packet
-            .write_interleaved(octx)
-            .map_err(|err| job.ff(JobError::Unsupported, "the muxer", err))?;
         job.hold();
     }
     for stream in streams.iter() {
-        if stream.left_out > stream.packets / DAMAGED {
+        // tags between frames of sound may be many packets
+        let most = if stream.is_video() {
+            stream.packets / DAMAGED
+        } else {
+            stream.packets
+        };
+        if stream.left_out > most {
             return Err(JobError::BadInput("a stream is not what its codec says".to_string()));
         }
     }
@@ -493,8 +695,29 @@ fn copy(
     Ok(())
 }
 
+fn write(job: &Job, octx: &mut Output, stream: &mut Copied, to: usize, mut packet: Packet) -> JobResult<()> {
+    if !times(stream, &mut packet) {
+        return Err(JobError::Unsupported(
+            "the times of a stream begin anew within the file".to_string(),
+        ));
+    }
+    stream.packets += 1;
+    let end = packet
+        .pts()
+        .or(packet.dts())
+        .unwrap_or(0)
+        .saturating_add(packet.duration());
+    stream.end_ms = stream.end_ms.max(av::ms(end, stream.out_time_base));
+    packet.set_stream(to);
+    packet.set_position(-1);
+    packet
+        .write_interleaved(octx)
+        .map_err(|err| job.ff(JobError::Unsupported, "the muxer", err))
+}
+
 /// A packet's times in the copy: from the file's start, in the copy's time base, each decoded after the one before.
-fn times(stream: &mut Copied, packet: &mut Packet) {
+/// False where they begin anew, as in files joined to one, whose second part would have no time of its own.
+fn times(stream: &mut Copied, packet: &mut Packet) -> bool {
     let earlier = |ts: Option<i64>| ts.map(|ts| ts.saturating_sub(stream.shift));
     packet.set_pts(earlier(packet.pts()));
     packet.set_dts(earlier(packet.dts()));
@@ -504,12 +727,16 @@ fn times(stream: &mut Copied, packet: &mut Packet) {
         packet.set_pts(packet.dts());
     }
     if let (Some(dts), Some(last)) = (packet.dts(), stream.last_dts) {
+        if av::ms(last.saturating_sub(dts), stream.out_time_base) > ANEW_MS {
+            return false;
+        }
         if dts <= last {
             packet.set_dts(Some(last + 1));
             packet.set_pts(packet.pts().map(|pts| pts.max(last + 1)));
         }
     }
     stream.last_dts = packet.dts().or(stream.last_dts);
+    true
 }
 
 /// The finished file, read as anybody would read it: that it says nothing but what is kept, and is what was copied.
@@ -549,11 +776,13 @@ fn check(job: &mut Job, files: &JobFiles, path: &str, streams: &[Copied], kept: 
         if in_ogg && *id == codec::Id::VORBIS {
             continue;
         }
-        if !private.is_empty() && !matches!(scrub::private_data(*id, private), Ok(None)) {
+        if !matches!(scrub::private_data(*id, private), Ok(None)) {
             return Err(says("something in a stream's private data"));
         }
     }
     let mut end_ms = 0;
+    let mut leads = 0;
+    let mut read = 0;
     let mut packet = Packet::empty();
     loop {
         job.check()?;
@@ -573,14 +802,48 @@ fn check(job: &mut Job, files: &JobFiles, path: &str, streams: &[Copied], kept: 
             .saturating_add(packet.duration());
         end_ms = end_ms.max(av::ms(end, *base));
         job.progress(end_ms, None);
-        if *is_video {
-            let clean = Coded::of(*id, private)
-                .zip(packet.data_mut())
-                .is_none_or(|(coded, data)| coded.packet(data) == Ok(false));
-            if !clean {
-                return Err(says("something inside its picture"));
+        read += u64::from(!matches!(
+            Kind::of(*id, private, *is_video),
+            Some(Kind::Sound(Sound::Held))
+        ));
+        leads += u64::from(*is_video && packet.pts().is_some_and(|pts| pts < 0));
+        let is_known = |beside: SideData| match beside.kind() {
+            Beside::SkipSamples => true,
+            // the headers of sound in Ogg, handed on with its first packet
+            Beside::NewExtraData => {
+                in_ogg
+                    && scrub::private_data(*id, beside.data()).is_ok_and(|clean| {
+                        clean.as_deref().unwrap_or(beside.data())
+                            == scrub::private_data(*id, private)
+                                .ok()
+                                .flatten()
+                                .as_deref()
+                                .unwrap_or(private)
+                    })
             }
+            Beside::MetadataUpdate => in_ogg && pairs(beside.data()).all(|(key, value)| is_kept(kept, key, value)),
+            _ => false,
+        };
+        if !packet.side_data().all(is_known) {
+            return Err(says("something beside its picture or sound"));
         }
+        let is_clean = Kind::of(*id, private, *is_video)
+            .zip(packet.data_mut())
+            .is_some_and(|(kind, data)| kind.packet(data) == Ok((data.len(), false)));
+        if !is_clean {
+            return Err(says("something inside its picture or sound"));
+        }
+    }
+    // sound that begins anew within a file has times of its own, by which a part of it would not be read; samples may be in
+    // packets of another size
+    let of_packets = streams.iter().filter(|stream| stream.kind != Kind::Sound(Sound::Held));
+    let written: u64 = of_packets.map(|stream| stream.packets).sum();
+    if read + FEW + written / DAMAGED < written {
+        return Err(differs("a part of it is missing"));
+    }
+    // what a trimmed film does not show is before its start here too
+    if leads < streams.iter().map(|stream| stream.leads).sum() {
+        return Err(differs("it shows what was cut away"));
     }
     let written = streams.iter().map(|stream| stream.end_ms).max().unwrap_or(0);
     if end_ms.abs_diff(written) > END_MARGIN_MS {
@@ -591,16 +854,10 @@ fn check(job: &mut Job, files: &JobFiles, path: &str, streams: &[Copied], kept: 
 
 /// What the opened copy says beyond what is kept, if anything. Only what is known to say nothing passes.
 fn said(copy: &Input, kept: &Kept) -> Option<&'static str> {
-    // of a sound in Ogg the file's tags are the stream's
-    let is_kept = |key: &str, value: &str| {
-        kept.tags
-            .iter()
-            .any(|(name, words)| key.eq_ignore_ascii_case(name) && (words == value || value.is_empty()))
-    };
     let of_file = copy.metadata().iter().all(|(key, value)| match key {
         "major_brand" | "minor_version" | "compatible_brands" => value.len() <= 64,
         "encoder" => is_writer(value),
-        _ => is_kept(key, value),
+        _ => is_kept(kept, key, value),
     });
     if !of_file {
         return Some("something in its metadata");
@@ -623,7 +880,7 @@ fn said(copy: &Input, kept: &Kept) -> Option<&'static str> {
             "DURATION" => value
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || matches!(byte, b':' | b'.')),
-            _ => is_kept(key, value),
+            _ => is_kept(kept, key, value),
         });
         if !of_stream {
             return Some("something of a stream");
@@ -633,6 +890,22 @@ fn said(copy: &Input, kept: &Kept) -> Option<&'static str> {
         .chapters()
         .any(|chapter| chapter.metadata().iter().any(|(_, value)| !value.is_empty()));
     of_chapters.then_some("something of a chapter")
+}
+
+/// Whether a tag is one that is kept; of a sound in Ogg the file's are the stream's.
+fn is_kept(kept: &Kept, key: &str, value: &str) -> bool {
+    kept.tags
+        .iter()
+        .any(|(name, words)| key.eq_ignore_ascii_case(name) && (words == value || value.is_empty()))
+}
+
+/// Tags as FFmpeg hands them on beside a packet: names and values, a zero after each.
+fn pairs(data: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+    let mut words = data
+        .split_inclusive(|byte| *byte == 0)
+        .map(|words| words.strip_suffix(&[0]).unwrap_or(words))
+        .map(|words| std::str::from_utf8(words).unwrap_or("?"));
+    std::iter::from_fn(move || Some((words.next()?, words.next().unwrap_or("?"))))
 }
 
 /// FFmpeg's own name, without a version.

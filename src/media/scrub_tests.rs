@@ -22,7 +22,9 @@ fn has(data: &[u8], words: &[u8]) -> bool {
     data.windows(words.len()).any(|part| part == words)
 }
 
-const AVCC: &[u8] = &[1, 0x64, 0, 0x28, 0xff, 0xe1, 0];
+const AVCC: &[u8] = &[
+    1, 0x64, 0, 0x28, 0xff, 0xe1, 0, 2, 0x67, 9, 1, 0, 2, 0x68, 8, 0xfd, 0xf8, 0xf8, 0,
+];
 
 /// The words a camera or an encoder wrote are gone; timing, captions and the picture are as they were, and so is the size.
 #[test]
@@ -60,6 +62,18 @@ fn an_h264_packet_keeps_what_a_decoder_needs() {
         Coded::of(Id::H264, AVCC).unwrap().packet(&mut [0, 0, 1, 0, 6]),
         Err(Unreadable)
     );
+}
+
+/// The parameters of a stream stay as they are, and what no decoder needs is a filler of the standard's.
+#[test]
+fn a_stream_has_its_parameters_and_its_pictures() {
+    assert_eq!(private_data(Id::H264, AVCC), Ok(None));
+    let picture = [0x65, 5, 6, 7];
+    let mut packet = [unit(&[0x10, 1, 2, 3]), unit(&picture)].concat();
+    let coded = Coded::of(Id::H264, AVCC).unwrap();
+    assert_eq!(coded.packet(&mut packet), Ok(true));
+    assert_eq!(packet, [unit(&[12, 0xff, 0xff, 0x80]), unit(&picture)].concat());
+    assert_eq!(coded.packet(&mut packet), Ok(false));
 }
 
 /// An encoder's words in the private data of an HEVC stream, beside its parameter sets.

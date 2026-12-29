@@ -11,13 +11,14 @@
  * <https://www.gnu.org/licenses/>.
  */
 
-//! What a recorder writes inside the coded picture itself, taken out in place: a copy of a stream ([`super::strip`]) carries
+//! What a recorder writes inside the coded picture itself, taken out in place (for sound see [`super::sound`]): a copy of a stream ([`super::strip`]) carries
 //! its packets as they are, and a camera may have put its own words among them. AVCHD camcorders write the date and the
 //! place into the H.264 stream, and encoders their name and settings.
 //!
-//! - **What is kept is listed, not what goes.** Of the messages of an H.264 or HEVC stream (SEI) only those stay that a
-//!   decoder or a screen needs: buffering and timing, frame packing, turning, HDR and closed captions. Every other is
-//!   overwritten, whatever its number.
+//! - **What is kept is listed, not what goes.** Of the units of an H.264 or HEVC stream only the picture's, its parameters'
+//!   and its messages' stay, and of the messages (SEI) those that a decoder or a screen needs: buffering and timing,
+//!   frame packing, turning, HDR and closed captions, each no longer than it can be. Every other is overwritten, whatever its
+//!   number: a unit becomes the filler that the standard has. The other codecs are held to such lists too.
 //! - **In place.** A message's bytes are overwritten and no size changes, so nothing of the container has to follow, and a
 //!   packet stays the packet the demuxer gave. The decoder passes over a message of a kind it does not know.
 //! - **A codec not listed here is not copied** ([`Coded::of`]): nobody has looked at what its pictures may say.
@@ -28,6 +29,8 @@
 use std::ops::Range;
 
 use ffmpeg_next::codec::Id;
+
+use super::sound;
 
 /// How the pictures of a stream are written, as far as words may be among them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +108,7 @@ impl Coded {
     pub fn packet(self, data: &mut [u8]) -> Scrubbed {
         match self {
             Coded::Units { hevc, length: 0 } => {
-                let mut changed = false;
+                let mut changed = before_start_codes(data)?;
                 for unit in after_start_codes(data) {
                     changed |= picture_unit(&mut data[unit], hevc);
                 }
@@ -125,7 +128,8 @@ impl Coded {
                 Ok(changed)
             }
             Coded::StartCodes(kind) => {
-                let mut changed = false;
+                // a frame of VC-1 may be without its code
+                let mut changed = kind != StartCodes::Vc1 && before_start_codes(data)?;
                 for unit in after_start_codes(data) {
                     changed |= words_unit(&mut data[unit], kind);
                 }
@@ -144,19 +148,35 @@ impl Coded {
 ///
 /// Private data that is not what its codec's is.
 pub fn private_data(id: Id, data: &[u8]) -> Result<Option<Vec<u8>>, Unreadable> {
+    if data.is_empty() {
+        return Ok(None);
+    }
     let mut clean = data.to_vec();
+    let or_none = |clean: Vec<u8>| Ok((clean != data).then_some(clean));
     let changed = match id {
-        Id::HEVC if is_hvcc(data) => hvcc(&mut clean)?,
-        Id::H264 if data.first() == Some(&1) => false,
+        Id::HEVC if is_hvcc(data) => return hvcc(clean).and_then(or_none),
+        Id::H264 if data.first() == Some(&1) => return avcc(data).and_then(or_none),
         // the header of `av1C`, then OBUs
-        Id::AV1 if data.first() == Some(&0x81) && data.len() > 4 => obus(&mut clean[4..])?,
-        Id::AV1 => false,
-        Id::MJPEG => false,
-        Id::VORBIS => return vorbis(data).map(|clean| (clean != data).then_some(clean)),
-        Id::FLAC => return flac(data).map(|clean| (clean.len() != data.len()).then(|| clean.to_vec())),
+        Id::AV1 if data.first() == Some(&0x81) => obus(clean.get_mut(4..).ok_or(Unreadable)?)?,
+        Id::AV1 => obus(&mut clean)?,
+        Id::VORBIS => return vorbis(data).and_then(or_none),
+        Id::FLAC => return flac(data).map(<[u8]>::to_vec).and_then(or_none),
+        // the name of its kind, which Matroska keeps
+        Id::PRORES
+            if [b"apch", b"apcn", b"apcs", b"apco", b"ap4h", b"ap4x"]
+                .iter()
+                .any(|kind| data == &kind[..]) =>
+        {
+            false
+        }
+        // a few numbers that decoders read
+        Id::WMV1 | Id::WMV2 | Id::WMV3 if data.len() <= 8 => false,
+        Id::WMV1 | Id::WMV2 | Id::WMV3 => return Err(Unreadable),
         _ => match Coded::of(id, &[]) {
             Some(coded @ (Coded::Units { .. } | Coded::StartCodes(_))) => coded.packet(&mut clean)?,
-            _ => false,
+            // what no decoder needs
+            Some(_) => return or_none(Vec::new()),
+            None => return sound::private_data(id, data),
         },
     };
     Ok(changed.then_some(clean))
@@ -167,24 +187,97 @@ fn is_hvcc(data: &[u8]) -> bool {
     data.len() >= 23 && (data[0] != 0 || data[1] != 0 || data[2] > 1)
 }
 
-fn hvcc(data: &mut [u8]) -> Scrubbed {
-    let mut changed = false;
+/// `hvcC` with the parameter sets and messages that a decoder needs, and nothing after them.
+fn hvcc(mut data: Vec<u8>) -> Result<Vec<u8>, Unreadable> {
     let mut at = 23;
-    let two = |data: &[u8], at: usize| -> Result<usize, Unreadable> {
-        let bytes = data.get(at..at + 2).ok_or(Unreadable)?;
-        Ok(usize::from(bytes[0]) << 8 | usize::from(bytes[1]))
-    };
-    for _ in 0..data[22] {
-        let count = two(data, at + 1)?;
+    let count = data[22];
+    for _ in 0..count {
+        let units = two(&data, at + 1)?;
         at += 3;
-        for _ in 0..count {
-            let size = two(data, at)?;
+        for _ in 0..units {
+            let size = two(&data, at)?;
             at += 2;
-            changed |= picture_unit(data.get_mut(at..at + size).ok_or(Unreadable)?, true);
+            picture_unit(data.get_mut(at..at + size).ok_or(Unreadable)?, true);
             at += size;
         }
     }
-    Ok(changed)
+    data.truncate(at);
+    Ok(data)
+}
+
+/// `avcC` made anew of its header and its parameter sets, and of what a high profile has behind them.
+fn avcc(data: &[u8]) -> Result<Vec<u8>, Unreadable> {
+    const SETS: u8 = 7;
+    const PICTURES: u8 = 8;
+    const EXTENSIONS: u8 = 13;
+    let mut clean = data.get(..5).ok_or(Unreadable)?.to_vec();
+    clean[4] |= 0xfc;
+    let mut at = 5;
+    // each list a count and the units, each after its length
+    let mut list = |at: &mut usize, bits: u8, kind: u8| -> Result<(), Unreadable> {
+        let count = *data.get(*at).ok_or(Unreadable)? & bits;
+        clean.push(count | !bits);
+        *at += 1;
+        for _ in 0..count {
+            let end = *at + 2 + two(data, *at)?;
+            let unit = data.get(*at..end).ok_or(Unreadable)?;
+            if unit.get(2).is_none_or(|first| first & 0x1f != kind) {
+                return Err(Unreadable);
+            }
+            clean.extend_from_slice(unit);
+            *at = end;
+        }
+        Ok(())
+    };
+    list(&mut at, 0x1f, SETS)?;
+    list(&mut at, 0xff, PICTURES)?;
+    // what comes then in a file of another profile, or is no such thing, is left out
+    if matches!(data[1], 66 | 77 | 88) {
+        return Ok(clean);
+    }
+    let Some(&[chroma, luma_depth, chroma_depth, _]) = data.get(at..at + 4) else {
+        return Ok(clean);
+    };
+    if chroma & 0xfc != 0xfc || luma_depth & 0xf8 != 0xf8 || chroma_depth & 0xf8 != 0xf8 {
+        return Ok(clean);
+    }
+    let sets = clean.len();
+    clean.extend([chroma, luma_depth, chroma_depth]);
+    at += 3;
+    let mut extensions = clean;
+    let count = data[at];
+    extensions.push(count);
+    at += 1;
+    for _ in 0..count {
+        let unit = two(data, at).ok().and_then(|size| data.get(at..at + 2 + size));
+        match unit {
+            Some(unit) if unit.get(2).is_some_and(|first| first & 0x1f == EXTENSIONS) => {
+                extensions.extend_from_slice(unit);
+                at += unit.len();
+            }
+            _ => {
+                extensions.truncate(sets);
+                break;
+            }
+        }
+    }
+    Ok(extensions)
+}
+
+fn two(data: &[u8], at: usize) -> Result<usize, Unreadable> {
+    let bytes = data.get(at..at + 2).ok_or(Unreadable)?;
+    Ok(usize::from(bytes[0]) << 8 | usize::from(bytes[1]))
+}
+
+/// Zeroes what a packet has before its first start code. A few bytes without one are an encoder's sign that no picture
+/// comes.
+fn before_start_codes(data: &mut [u8]) -> Scrubbed {
+    const SIGN: usize = 8;
+    match data.windows(3).position(|part| part == [0, 0, 1]) {
+        Some(first) => Ok(zero(&mut data[..first])),
+        None if data.len() <= SIGN => Ok(false),
+        None => Err(Unreadable),
+    }
 }
 
 /// Where the units after each `00 00 01` are, without the zeros before the next.
@@ -214,13 +307,38 @@ fn after_start_codes(data: &[u8]) -> Vec<Range<usize>> {
 
 // ---- H.264 and HEVC ----
 
-/// The messages of an H.264 stream that stay: buffering, timing, filler, recovery, scenes and stills, frame packing,
+/// The messages of an H.264 stream that stay, each with the most bytes it has: buffering, timing, recovery, frame packing,
 /// turning, HDR (mastering display, light level, transfer, ambient light).
-const H264_KEPT: &[usize] = &[0, 1, 3, 6, 9, 10, 11, 45, 47, 137, 144, 147, 148];
+const H264_KEPT: &[(usize, usize)] = &[
+    (0, 512),
+    (1, 128),
+    (6, 8),
+    (45, 32),
+    (47, 16),
+    (137, 24),
+    (144, 4),
+    (147, 1),
+    (148, 8),
+];
 /// Those of an HEVC stream: the same, its structure and its hashes, alpha, and the two pictures of a spatial video.
-const HEVC_KEPT: &[usize] = &[
-    0, 1, 3, 6, 45, 47, 128, 129, 130, 131, 132, 133, 134, 135, 137, 144, 147, 148, 160, 161, 162, 163, 164, 165, 166,
-    167, 168, 176,
+const HEVC_KEPT: &[(usize, usize)] = &[
+    (0, 512),
+    (1, 1024),
+    (6, 8),
+    (45, 32),
+    (47, 16),
+    (128, 256),
+    (129, 32),
+    (130, 128),
+    (131, 2),
+    (132, 49),
+    (137, 24),
+    (144, 4),
+    (147, 1),
+    (148, 8),
+    (165, 16),
+    (168, 4),
+    (176, 256),
 ];
 
 /// Registered messages (ITU-T T.35) that stay, by how they begin: closed captions, the active part of the picture,
@@ -236,29 +354,54 @@ const REGISTERED_KEPT: &[&[u8]] = &[
 /// The registered message of a user (ITU-T T.35).
 const REGISTERED: usize = 4;
 
+/// A unit after its length or start code: a picture's, its parameters' and its messages' stay, and a mark as long as it is.
 fn picture_unit(unit: &mut [u8], hevc: bool) -> bool {
     let Some(first) = unit.first().copied() else {
         return false;
     };
     if hevc {
-        // 62 and 63 are Dolby Vision's
         match (first >> 1) & 0x3f {
-            39 | 40 => messages(unit.get_mut(2..).unwrap_or_default(), HEVC_KEPT),
-            41..=61 => overwrite(unit.get_mut(2..).unwrap_or_default(), None),
-            _ => false,
+            39 | 40 => return messages(unit.get_mut(2..).unwrap_or_default(), HEVC_KEPT),
+            // slices, parameters; 62 and 63 are Dolby Vision's
+            0..=9 | 16..=21 | 32..=34 | 62 | 63 => return false,
+            35 if unit.len() <= 3 => return false,
+            36 | 37 if unit.len() <= 2 => return false,
+            _ => {}
         }
+        filler(unit, &[38 << 1, 1])
     } else {
         match first & 0x1f {
-            6 => messages(&mut unit[1..], H264_KEPT),
-            0 | 24..=31 => overwrite(&mut unit[1..], None),
-            _ => false,
+            6 => return messages(&mut unit[1..], H264_KEPT),
+            // slices, parameters
+            1..=5 | 7 | 8 | 13 => return false,
+            9 if unit.len() <= 2 => return false,
+            10 | 11 if unit.len() == 1 => return false,
+            _ => {}
         }
+        filler(unit, &[12])
     }
+}
+
+/// Makes a unit the filler that decoders pass over: ones, and the bit that ends it.
+fn filler(unit: &mut [u8], header: &[u8]) -> bool {
+    let head = header.len().min(unit.len());
+    let last = unit.len() - 1;
+    let mut changed = false;
+    for (at, byte) in unit.iter_mut().enumerate() {
+        let put = match at {
+            _ if at < head => header[at],
+            _ if at == last => 0x80,
+            _ => 0xff,
+        };
+        changed |= *byte != put;
+        *byte = put;
+    }
+    changed
 }
 
 /// The messages of a unit: each a kind, a size, and so many bytes, not counting the `03` that keeps two zeros from being
 /// a start code. One that does not fit is overwritten to the end.
-fn messages(unit: &mut [u8], kept: &[usize]) -> bool {
+fn messages(unit: &mut [u8], kept: &[(usize, usize)]) -> bool {
     // where the bytes of the message are, without those
     let mut bytes = Vec::with_capacity(unit.len());
     let mut zeros = 0;
@@ -298,34 +441,29 @@ fn messages(unit: &mut [u8], kept: &[usize]) -> bool {
         let whole = end <= bytes.len();
         let message = &bytes[at..end.min(bytes.len())];
         let stays = whole
-            && (kept.contains(&kind)
+            && (kept.iter().any(|(known, most)| *known == kind && size <= *most)
                 || kind == REGISTERED
                     && REGISTERED_KEPT.iter().any(|known| {
                         known.len() <= size && known.iter().zip(message).all(|(byte, at)| unit[*at] == *byte)
                     }));
         if !stays {
-            changed |= overwrite(unit, Some(message));
+            changed |= overwrite(unit, message);
         }
         at = end;
     }
     changed
 }
 
-/// Overwrites the bytes of `unit` (those at `places`, or all) with ones. A `00 00 03` stays: its last byte is not counted
-/// as one of the message, and without the zeros before it it would be.
-fn overwrite(unit: &mut [u8], places: Option<&[usize]>) -> bool {
-    let size = unit.len();
+/// Overwrites the bytes of `unit` at `places` with ones. A `00 00 03` stays: its last byte is not counted as one of the
+/// message, and without the zeros before it it would be.
+fn overwrite(unit: &mut [u8], places: &[usize]) -> bool {
     let mut changed = false;
-    let mut put = |at: usize| {
+    for &at in places {
         let guard = |from: Option<usize>| from.is_some_and(|from| unit.get(from..from + 3) == Some(&[0, 0, 3]));
         if unit[at] != 0xff && !(guard(Some(at)) || guard(at.checked_sub(1)) || guard(at.checked_sub(2))) {
             unit[at] = 0xff;
             changed = true;
         }
-    };
-    match places {
-        Some(places) => places.iter().copied().for_each(&mut put),
-        None => (0..size).for_each(&mut put),
     }
     changed
 }
@@ -346,11 +484,16 @@ fn words_unit(unit: &mut [u8], kind: StartCodes) -> bool {
     };
     let stays = match (kind, *code) {
         (StartCodes::Mpeg2, 0xb2) => MPEG2_KEPT.iter().any(|known| words.starts_with(known)),
+        // pictures and their parts, sequences, extensions, groups
+        (StartCodes::Mpeg2, 0x00..=0xaf | 0xb3 | 0xb5 | 0xb7 | 0xb8) => true,
         (StartCodes::Mpeg4, 0xb2) => {
             words.len() <= MOST_NAME && MPEG4_KEPT.iter().any(|known| words.starts_with(known))
         }
-        (StartCodes::Vc1, 0x1b..=0x1f) => false,
-        _ => true,
+        // objects, their layers, sequences, groups, planes
+        (StartCodes::Mpeg4, 0x00..=0x2f | 0xb0 | 0xb1 | 0xb3 | 0xb5 | 0xb6) => true,
+        // frames and their parts, entry points, sequences
+        (StartCodes::Vc1, 0x0a..=0x0f) => true,
+        _ => false,
     };
     if stays || words.iter().all(|byte| *byte == 0xff) {
         return false;
@@ -394,13 +537,14 @@ fn obus(data: &mut [u8]) -> Scrubbed {
         let unit = data.get_mut(body).ok_or(Unreadable)?;
         let kind = (header >> 3) & 15;
         let goes = match kind {
+            // sequences, delimiters, frames and their parts
+            1..=4 | 6..=8 => false,
             OBU_METADATA => match leb128(unit) {
                 Some((1..=3, _)) => false,
                 Some((REGISTERED, message)) => !REGISTERED_KEPT.iter().any(|known| message.starts_with(known)),
                 _ => true,
             },
-            OBU_PADDING => true,
-            _ => false,
+            _ => true,
         };
         if goes {
             if let Some((last, padding)) = unit.split_last_mut() {
@@ -421,7 +565,7 @@ fn obus(data: &mut [u8]) -> Scrubbed {
 // ---- Motion JPEG ----
 
 /// The pictures of a packet (one, or two of an interlaced film): of their segments only those that say how to decode
-/// stay, a color profile among them, and nothing after the last picture.
+/// stay, and nothing after the last picture.
 fn jpegs(data: &mut [u8]) -> Scrubbed {
     let mut changed = false;
     let mut at = 0;
@@ -456,11 +600,14 @@ fn jpegs(data: &mut [u8]) -> Scrubbed {
             let end = at + size;
             let segment = data.get_mut(at + 2..end).ok_or(Unreadable)?;
             let words = match marker {
-                // JFIF or AVI1, without its small picture
-                0xe0 => segment.get_mut(14..).unwrap_or_default(),
-                0xe2 if segment.starts_with(b"ICC_PROFILE\0") => &mut [],
-                0xe1..=0xed | 0xef | 0xfe => segment,
-                _ => &mut [],
+                // how it is coded: tables, sizes, scans
+                0xc0..=0xcf | 0xda..=0xdf => &mut [],
+                // JFIF or AVI1, without its small picture; Adobe's, which says how the colors are
+                0xe0 if segment.starts_with(b"JFIF\0") || segment.starts_with(b"AVI1") => {
+                    segment.get_mut(14..).unwrap_or_default()
+                }
+                0xee if segment.starts_with(b"Adobe") => segment.get_mut(12..).unwrap_or_default(),
+                _ => segment,
             };
             changed |= zero(words);
             at = end;
