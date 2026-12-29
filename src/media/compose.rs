@@ -556,7 +556,7 @@ impl VideoReader {
                 self.flushed = true;
                 continue;
             }
-            match packet.read(&mut self.input) {
+            match av::read_packet(&mut packet, &mut self.input) {
                 Ok(()) => {
                     if packet.stream() != self.index {
                         continue;
@@ -649,7 +649,7 @@ fn decode_picture(job: &Job, files: &JobFiles, path: &str) -> JobResult<frame::V
     let mut decoder = av::video_decoder(&input, index, 1)?;
     let mut packet = Packet::empty();
     let mut decoded = frame::Video::empty();
-    while packet.read(&mut input).is_ok() {
+    while av::read_packet(&mut packet, &mut input).is_ok() {
         job.check()?;
         if packet.stream() == index {
             let _ = decoder.send_packet(&packet);
@@ -1390,7 +1390,7 @@ impl MixReader {
                 self.decoder_flushed = true;
                 continue;
             }
-            match packet.read(&mut self.input) {
+            match av::read_packet(&mut packet, &mut self.input) {
                 Ok(()) => {
                     if packet.stream() == self.index {
                         match self.decoder.send_packet(&packet) {

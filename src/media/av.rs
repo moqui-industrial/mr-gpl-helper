@@ -197,6 +197,13 @@ pub fn open_job_input(job: &Job, files: &JobFiles, path: &str) -> JobResult<Inpu
     open_input(file, job.cancel_flag())
 }
 
+/// The input's next packet in `packet`, the last one's bytes given back first: `Packet::read` alone writes over them, and
+/// a job would keep every byte it read until the helper ends.
+pub fn read_packet(packet: &mut ff::Packet, input: &mut Input) -> Result<(), ff::Error> {
+    *packet = ff::Packet::empty();
+    packet.read(input)
+}
+
 /// An FFmpeg error while opening or reading an input: its fixed text, never what the file holds.
 pub fn input_error(err: ff::Error) -> JobError {
     JobError::BadInput(format!("not media this helper reads: {err}"))

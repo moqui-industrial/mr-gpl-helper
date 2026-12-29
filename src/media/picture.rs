@@ -218,7 +218,7 @@ where
     let mut bad = 0u32;
     loop {
         job.check()?;
-        match packet.read(input) {
+        match av::read_packet(&mut packet, input) {
             Ok(()) => {
                 if packet.stream() != index {
                     continue;

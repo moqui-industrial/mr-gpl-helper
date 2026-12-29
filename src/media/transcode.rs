@@ -139,7 +139,7 @@ pub fn run(job: &mut Job, files: &JobFiles, request: &Transcode, context: &Conte
         if video_done && audio_done {
             break;
         }
-        match packet.read(&mut input) {
+        match av::read_packet(&mut packet, &mut input) {
             Ok(()) => {
                 let index = packet.stream();
                 if let Some(pipe) = video.as_mut().filter(|pipe| pipe.out.index == index && !pipe.out.done) {

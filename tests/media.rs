@@ -2362,3 +2362,46 @@ fn compose_refuses_a_picture_outside_its_directories() {
     assert!(recording.dirs.work_files().is_empty());
     helper.close();
 }
+
+/// A job gives back each packet it read: its memory is that of what it decodes, however long the file (400 MB of
+/// silence here, a sparse file).
+#[test]
+#[cfg(target_os = "linux")]
+fn a_long_file_is_read_in_little_memory() {
+    const LENGTH: u32 = 400_000_000;
+    let dirs = Dirs::new();
+    let (mut helper, _) = Helper::ready();
+    let path = dirs.input.join("long.wav");
+    let mut wav = fs::File::create(&path).unwrap();
+    let mut header = b"RIFF".to_vec();
+    header.extend((LENGTH + 36).to_le_bytes());
+    header.extend(b"WAVEfmt ");
+    header.extend(16u32.to_le_bytes());
+    // PCM, two channels of 16 bits at 192 kHz
+    for word in [1u16, 2] {
+        header.extend(word.to_le_bytes());
+    }
+    header.extend(192_000u32.to_le_bytes());
+    header.extend((192_000u32 * 4).to_le_bytes());
+    for word in [4u16, 16] {
+        header.extend(word.to_le_bytes());
+    }
+    header.extend(b"data");
+    header.extend(LENGTH.to_le_bytes());
+    wav.write_all(&header).unwrap();
+    wav.set_len(u64::from(LENGTH) + 44).unwrap();
+    let job = helper.send(Command::Waveform(Waveform {
+        dirs: dirs.job(),
+        input: s(&path),
+        peaks: 10,
+    }));
+    let mut most = 0;
+    loop {
+        match helper.next_line() {
+            FromHelper::Progress(progress) => most = most.max(progress.memory_bytes.unwrap_or(0)),
+            FromHelper::Peaks(peaks) => break assert_eq!(peaks.job, job),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(most > 0 && most < 300_000_000, "{most} bytes of memory");
+}
