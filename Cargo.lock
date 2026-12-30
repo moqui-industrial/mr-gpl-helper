@@ -416,7 +416,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "moqui-helper"
 version = "0.1.0"
-source = "git+https://github.com/moqui/mr-moqui?rev=6d40398d6a465d21e5b3065eb6339c42d684c80f#6d40398d6a465d21e5b3065eb6339c42d684c80f"
+source = "git+https://github.com/moqui/mr-moqui?rev=688b0c520a78e6bac42fdbde67e90c8ad836c158#688b0c520a78e6bac42fdbde67e90c8ad836c158"
 dependencies = [
  "serde",
  "serde_json",
@@ -425,7 +425,7 @@ dependencies = [
 [[package]]
 name = "moqui-media"
 version = "0.1.0"
-source = "git+https://github.com/moqui/mr-moqui?rev=6d40398d6a465d21e5b3065eb6339c42d684c80f#6d40398d6a465d21e5b3065eb6339c42d684c80f"
+source = "git+https://github.com/moqui/mr-moqui?rev=688b0c520a78e6bac42fdbde67e90c8ad836c158#688b0c520a78e6bac42fdbde67e90c8ad836c158"
 dependencies = [
  "moqui-helper",
  "serde",
@@ -435,7 +435,7 @@ dependencies = [
 [[package]]
 name = "moqui-mesh"
 version = "0.1.0"
-source = "git+https://github.com/moqui/mr-moqui?rev=6d40398d6a465d21e5b3065eb6339c42d684c80f#6d40398d6a465d21e5b3065eb6339c42d684c80f"
+source = "git+https://github.com/moqui/mr-moqui?rev=688b0c520a78e6bac42fdbde67e90c8ad836c158#688b0c520a78e6bac42fdbde67e90c8ad836c158"
 dependencies = [
  "moqui-helper",
  "serde",
