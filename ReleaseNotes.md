@@ -7,6 +7,11 @@ mr-gpl-helper 0.1.0 is the first release of the helper programs that carry mr-mo
 that mr-moqui starts as a separate process and never links, with a subcommand for a radio running Meshtastic and one
 for media through FFmpeg.
 
+The media helper reads its source a part at a time and writes only into the job's own directory. It says what a file is,
+makes pictures, versions that a browser plays and copies without metadata, and takes subtitles out. Of an MP3 that does
+not say its length, or says less than it has (two files put together), it counts the frames, for two seconds at the most;
+past that the length is a guess, and is answered as one.
+
 What this release includes is recorded in these files:
 
 - [README.md](README.md): the helpers, the GPL boundary, installing it, and building and testing it
