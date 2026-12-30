@@ -40,6 +40,7 @@ pub mod codecs;
 pub mod compose;
 pub mod edits;
 pub mod files;
+mod frames;
 mod job;
 pub mod picture;
 pub mod presets;

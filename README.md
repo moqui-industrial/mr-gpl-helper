@@ -153,7 +153,8 @@ seccomp filter, core dumps, the memory limit).
   sample rate, channels, bit rate, duration, language, title, what it is for (the default, forced, for the hard of hearing), and its
   codec as a browser is asked for it (`avc1.640028`; `src/media/codecs.rs`); tags (the container's, then those of the audio stream of a file
   with no video, where Ogg and Opus keep them), chapters, and whether there is cover art. A sound whose file does not say its length (an MP3
-  without a count of its frames) is read to its end and its packets counted, as the guess by the bit rate is wrong by far for a variable one.
+  without a count of its frames) is read, two seconds at the most, and its frames
+  counted (`src/media/frames.rs`), as is one whose header counts less than the file has: two files put together. Past that time the length is FFmpeg's guess and the audio stream has none.
 - `thumbnail`: a JPEG or PNG of the frame at a time, or of the best of the first milliseconds (the keyframes and six frames
   across the window, scored by the variance of their brightness), turned upright and fitted into the box. WebP is
   answered `not_available`: the build has no WebP encoder.

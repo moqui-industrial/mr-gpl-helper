@@ -459,6 +459,13 @@ fn probe_tells_what_a_file_is() {
     for length in lengths.map(Option::unwrap_or_default) {
         assert!((6000..6300).contains(&length), "{length}");
     }
+
+    // Two files put together, of which the first one's header counts its own frames alone.
+    let one = fs::read(dirs.input.join("tone.mp3")).unwrap();
+    fs::write(dirs.input.join("twice.mp3"), one.repeat(2)).unwrap();
+    let [once, twice] =
+        ["tone.mp3", "twice.mp3"].map(|name| helper.probed(&dirs, &dirs.input(name)).duration_ms.unwrap());
+    assert!(twice.abs_diff(once * 2) < 120, "{once} {twice}");
     helper.close();
 }
 

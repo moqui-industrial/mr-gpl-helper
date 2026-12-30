@@ -13,26 +13,6 @@
 
 use super::*;
 
-/// The count is in the first frame behind the tags; the same words in a tag are none.
-#[test]
-fn an_mp3_says_its_count_in_its_first_frame() {
-    let tag = |text: &[u8]| {
-        [
-            b"ID3\x03\0\0\0\0\x01",
-            &[u8::try_from(text.len() - 128).unwrap()][..],
-            text,
-        ]
-        .concat()
-    };
-    let frame = |name: &[u8]| [&[0xff, 0xfb, 0x90, 0x64][..], &[0; 32], name, &[0; 60]].concat();
-    let long = [&b"Info"[..], &[0; 150]].concat();
-    let has = |bytes: Vec<u8>| has_count(std::io::Cursor::new(bytes));
-    assert!(has(frame(b"Xing")));
-    assert!(has([tag(&long), frame(b"Info")].concat()));
-    assert!(!has([tag(&long), frame(&[0; 4])].concat()));
-    assert!(!has(Vec::new()));
-}
-
 /// The container's tags win over its sound's; the stream's own language and handler are none; the list keeps its most.
 #[test]
 fn a_streams_tags_come_after_the_containers() {
