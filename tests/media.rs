@@ -77,6 +77,7 @@ impl Dirs {
             "rotated.mp4",
             "tone.wav",
             "tone.mp3",
+            "uncounted.mp3",
             "truncated.mp4",
             "offset.webm",
             "late.webm",
@@ -451,6 +452,13 @@ fn probe_tells_what_a_file_is() {
     let info = helper.probed(&dirs, &dirs.input("tone.mp3"));
     assert_eq!(info.container, "mp3");
     assert_eq!(stream(&info, proto::StreamKind::Audio).codec, "mp3");
+
+    // Four seconds at 32 kbit/s and two at 160, with no count of the frames: by the rate of its start it is far longer.
+    let info = helper.probed(&dirs, &dirs.input("uncounted.mp3"));
+    let lengths = [info.duration_ms, stream(&info, proto::StreamKind::Audio).duration_ms];
+    for length in lengths.map(Option::unwrap_or_default) {
+        assert!((6000..6300).contains(&length), "{length}");
+    }
     helper.close();
 }
 
@@ -843,6 +851,9 @@ fn web_audio_is_mp3_and_honours_a_trim() {
         ),
         ("mp3", Some("mp3"), None)
     );
+    // with the count of its frames, by which a player finds a time in it
+    let start = fs::read(&made.output).unwrap();
+    assert!(start[..4096].windows(4).any(|four| four == b"Xing" || four == b"Info"));
     let params = TranscodeParams {
         start_ms: Some(200),
         end_ms: Some(700),

@@ -14,8 +14,12 @@
 //! `probe`: what a file is. Every string from the file (tags, chapter titles, languages) has its control characters
 //! made spaces and is cut to the protocol's bounds; the lists are cut to theirs, and the answer is fitted to a line
 //! (`Probed::fit`).
+//!
+//! A sound whose file does not say how long it is (an MP3 without a count of its frames, ADTS) has only FFmpeg's guess
+//! by the bit rate of its start, which a variable rate makes wrong by far. Its packets are counted instead (`counted`).
 
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 
 use ff::format::context::Input;
 use ff::format::stream::Disposition;
@@ -33,13 +37,95 @@ use super::job::{checked, clean, Job, JobResult};
 
 pub fn run(job: &mut Job, files: &JobFiles, probe: &Probe) -> JobResult<Probed> {
     job.progress(0, None);
-    let input = av::open_job_input(job, files, &probe.input)?;
+    let mut input = av::open_job_input(job, files, &probe.input)?;
     job.check()?;
-    Ok(Probed {
-        job: job.id,
-        info: info(&input),
+    let mut info = info(&input);
+    let is_guessed = match info.container.as_str() {
+        "mp3" => !has_count(files.open_input(&probe.input, job.cancel_flag())?),
+        "aac" => true,
+        _ => false,
+    };
+    let count = if is_guessed { counted(job, &mut input)? } else { None };
+    job.check()?;
+    if let Some((index, duration_ms)) = count {
+        info.duration_ms = Some(duration_ms);
+        if let Some(sound) = info
+            .streams
+            .iter_mut()
+            .find(|stream| usize::try_from(stream.index) == Ok(index))
+        {
+            sound.duration_ms = Some(duration_ms);
+        }
     }
-    .fit())
+    Ok(Probed { job: job.id, info }.fit())
+}
+
+/// The most packets that are counted: some 14 hours of MP3. A longer file keeps the guess.
+const MAX_COUNTED: u64 = 2_000_000;
+
+/// Whether the first frame of an MP3 is one of LAME's or Fraunhofer's (Xing, Info, VBRI), which says how many follow. One
+/// that cannot be read has none.
+fn has_count(mut file: impl Read + Seek) -> bool {
+    let mut start = 0;
+    let mut head = Vec::new();
+    // past the tags before the sound, whose size is in four bytes of seven bits
+    for _ in 0..4 {
+        head.clear();
+        let read = file
+            .seek(SeekFrom::Start(start))
+            .and_then(|_| (&mut file).take(8192).read_to_end(&mut head));
+        if read.is_err() {
+            return false;
+        }
+        match head.get(..10) {
+            Some([b'I', b'D', b'3', _, _, _, size @ ..]) => {
+                start += 10 + size.iter().fold(0, |sum, byte| sum << 7 | u64::from(byte & 0x7f));
+            }
+            _ => break,
+        }
+    }
+    let named = |at: usize| matches!(head.get(at..at + 4), Some(b"Xing" | b"Info" | b"VBRI"));
+    let is_frame = |two: &[u8]| two[0] == 0xff && two[1] & 0xe0 == 0xe0;
+    let first = head.windows(2).position(is_frame);
+    // after the frame's head and what the layer has there, by its version and its channels
+    first.is_some_and(|at| [13, 21, 36].iter().any(|side| named(at + side)))
+}
+
+/// The sound of a file with no video: its stream, and how long its packets are together. The whole file is read, and
+/// nothing of it decoded.
+fn counted(job: &Job, input: &mut Input) -> JobResult<Option<(usize, u64)>> {
+    if av::best_stream(input, media::Type::Video).is_some() {
+        return Ok(None);
+    }
+    let Some(index) = av::best_stream(input, media::Type::Audio) else {
+        return Ok(None);
+    };
+    let Some(base) = input.stream(index).map(|stream| stream.time_base()) else {
+        return Ok(None);
+    };
+    let mut packet = ff::Packet::empty();
+    let (mut length, mut count) = (0_i64, 0_u64);
+    loop {
+        job.check()?;
+        match av::read_packet(&mut packet, input) {
+            Ok(()) if packet.stream() == index => {
+                length = length.saturating_add(packet.duration().max(0));
+                count += 1;
+                if count > MAX_COUNTED {
+                    return Ok(None);
+                }
+            }
+            Ok(()) => {}
+            Err(ff::Error::Eof) => break,
+            // what follows cannot be read: what was counted is no length of the file
+            Err(_) => {
+                job.check()?;
+                return Ok(None);
+            }
+        }
+    }
+    let duration_ms = av::ms(length, base);
+    Ok((duration_ms > 0).then_some((index, duration_ms)))
 }
 
 /// What an opened input is.

@@ -152,7 +152,8 @@ seccomp filter, core dumps, the memory limit).
 - `probe`: container, duration, bit rate; each stream's codec, size, rotation (from the display matrix), frame rate,
   sample rate, channels, bit rate, duration, language, title, what it is for (the default, forced, for the hard of hearing), and its
   codec as a browser is asked for it (`avc1.640028`; `src/media/codecs.rs`); tags (the container's, then those of the audio stream of a file
-  with no video, where Ogg and Opus keep them), chapters, and whether there is cover art.
+  with no video, where Ogg and Opus keep them), chapters, and whether there is cover art. A sound whose file does not say its length (an MP3
+  without a count of its frames) is read to its end and its packets counted, as the guess by the bit rate is wrong by far for a variable one.
 - `thumbnail`: a JPEG or PNG of the frame at a time, or of the best of the first milliseconds (the keyframes and six frames
   across the window, scored by the variance of their brightness), turned upright and fitted into the box. WebP is
   answered `not_available`: the build has no WebP encoder.
