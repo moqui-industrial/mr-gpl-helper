@@ -19,6 +19,9 @@
 //! - audio: the trim (`atrim`, `asetpts`), `loudnorm` where the preset has it, an admin's filter, `aresample` and
 //!   `aformat` to the encoder's rate, layout and sample format, in frames of the encoder's size.
 //!
+//! `web-video` may keep the one or the other as it is coded ([`CopyPipe`]): a film whose picture a browser plays takes the time of
+//! reading it, and not that of coding it again.
+//!
 //! A start is sought to the keyframe before it and the trim filters cut exactly; reading stops once every stream is
 //! past the end. The muxer writes through the output's own file handle (custom I/O), so an MP4 is written without
 //! `faststart` (its index at the end; browsers read it with a range request). The cancel flag is checked between
@@ -31,10 +34,12 @@ use ffmpeg_next as ff;
 use moqui_media::proto::{Encoded, Preset, Transcode};
 
 use super::av::{self, rescale, Chain};
+use super::edits;
 use super::files::JobFiles;
 use super::job::{Job, JobError, JobResult};
 use super::picture;
 use super::presets::{self, AudioSpec, Context, VideoSpec};
+use super::strip::unnamed;
 
 /// How far past the trim's end a stream is read before it counts as done (frames come out of order).
 const END_MARGIN_MS: u64 = 1000;
@@ -45,7 +50,14 @@ pub fn run(job: &mut Job, files: &JobFiles, request: &Transcode, context: &Conte
     }
     let spec = presets::spec(&request.preset, &request.params, context)?;
     let mut output = files.create_output(&request.output, job.id)?;
-    let mut input = av::open_job_input(job, files, &request.input)?;
+    let file = files.open_input(&request.input, job.cancel_flag())?;
+    // times made for packets that have none (AVI), which a copied stream needs
+    let own: &[(&str, &str)] = if spec.keep_video || spec.keep_audio {
+        &[("fflags", "+genpts")]
+    } else {
+        &[]
+    };
+    let mut input = av::open_input_with(file, job.cancel_flag(), own)?;
     let video_index = spec
         .video
         .as_ref()
@@ -85,7 +97,12 @@ pub fn run(job: &mut Job, files: &JobFiles, request: &Transcode, context: &Conte
         .map_err(|_| JobError::NotAvailable("this build has no muxer for the preset's container".to_string()))?;
     let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
 
+    let mut copied = Vec::new();
     let mut video = match (&spec.video, video_index) {
+        (Some(_), Some(index)) if spec.keep_video => {
+            copied.push(CopyPipe::new(&input, index, &trim, &mut octx, &spec.container)?);
+            None
+        }
         (Some(video_spec), Some(index)) => Some(VideoPipe::new(
             &input,
             index,
@@ -98,6 +115,10 @@ pub fn run(job: &mut Job, files: &JobFiles, request: &Transcode, context: &Conte
         _ => None,
     };
     let mut audio = match (&spec.audio, audio_index) {
+        (Some(_), Some(index)) if spec.keep_audio => {
+            copied.push(CopyPipe::new(&input, index, &trim, &mut octx, &spec.container)?);
+            None
+        }
         (Some(audio_spec), Some(index)) => Some(AudioPipe::new(
             &input,
             index,
@@ -119,11 +140,18 @@ pub fn run(job: &mut Job, files: &JobFiles, request: &Transcode, context: &Conte
     // open nothing (a segmenting or playlist muxer is not among the admin's containers either).
     let mut muxer_options = spec.muxer_options.clone();
     muxer_options.push(("protocol_whitelist".to_string(), "none".to_string()));
-    octx.write_header_with(dictionary(&muxer_options))
-        .map_err(|err| JobError::Internal(format!("the muxer's header: {err}")))?;
+    octx.write_header_with(dictionary(&muxer_options)).map_err(|err| {
+        let text = format!("the muxer's header: {err}");
+        if copied.is_empty() {
+            JobError::Internal(text)
+        } else {
+            JobError::Unsupported(text)
+        }
+    })?;
     for pipe in [video.as_mut().map(|v| &mut v.out), audio.as_mut().map(|a| &mut a.out)]
         .into_iter()
         .flatten()
+        .chain(copied.iter_mut().map(|pipe| &mut pipe.out))
     {
         pipe.stream_time_base = octx
             .stream(pipe.stream)
@@ -136,7 +164,7 @@ pub fn run(job: &mut Job, files: &JobFiles, request: &Transcode, context: &Conte
         job.check()?;
         let video_done = video.as_ref().is_none_or(|pipe| pipe.out.done);
         let audio_done = audio.as_ref().is_none_or(|pipe| pipe.out.done);
-        if video_done && audio_done {
+        if video_done && audio_done && copied.is_empty() {
             break;
         }
         match av::read_packet(&mut packet, &mut input) {
@@ -146,6 +174,9 @@ pub fn run(job: &mut Job, files: &JobFiles, request: &Transcode, context: &Conte
                     pipe.packet(job, &packet, &mut octx, total_ms)?;
                 } else if let Some(pipe) = audio.as_mut().filter(|pipe| pipe.out.index == index && !pipe.out.done) {
                     pipe.packet(job, &packet, &mut octx, total_ms)?;
+                } else if let Some(pipe) = copied.iter_mut().find(|pipe| pipe.out.index == index) {
+                    let packet = std::mem::replace(&mut packet, Packet::empty());
+                    pipe.packet(job, packet, &mut octx, total_ms)?;
                 }
                 job.hold();
             }
@@ -166,31 +197,44 @@ pub fn run(job: &mut Job, files: &JobFiles, request: &Transcode, context: &Conte
     if let Some(pipe) = audio.as_mut() {
         pipe.finish(job, &mut octx)?;
     }
-    let written = video.as_ref().map_or(0, |pipe| pipe.out.frames) + audio.as_ref().map_or(0, |pipe| pipe.out.frames);
+    let made: Vec<&Out> = [
+        video.as_ref().map(|pipe| &pipe.out),
+        audio.as_ref().map(|pipe| &pipe.out),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(copied.iter().map(|pipe| &pipe.out))
+    .collect();
+    let written: u64 = made.iter().map(|out| out.frames).sum();
     if written == 0 {
         return Err(JobError::BadInput("nothing of the input was decoded".to_string()));
     }
     octx.write_trailer()
         .map_err(|err| JobError::Internal(format!("the muxer's trailer: {err}")))?;
     drop(octx);
+    if copied.iter().any(|pipe| pipe.is_hvc1()) {
+        output.corrected(|file| {
+            let len = file.metadata()?.len();
+            edits::name_hvc1(file, len)
+        })?;
+    }
     let bytes = output.commit()?;
-    let duration_ms = [
-        video.as_ref().and_then(|p| p.out.end_ms),
-        audio.as_ref().and_then(|p| p.out.end_ms),
-    ]
-    .into_iter()
-    .flatten()
-    .max();
+    let duration_ms = made.iter().filter_map(|out| out.end_ms).max();
+    let codec_of = |index: Option<usize>| {
+        let out = made.iter().find(|out| Some(out.index) == index)?;
+        Some(out.codec.clone())
+    };
+    let kept = copied.iter().find_map(|pipe| pipe.size);
     Ok(Encoded {
         job: job.id,
         output: request.output.clone(),
         bytes,
         duration_ms,
-        width: video.as_ref().map(|pipe| pipe.width),
-        height: video.as_ref().map(|pipe| pipe.height),
+        width: video.as_ref().map(|pipe| pipe.width).or(kept.map(|size| size.0)),
+        height: video.as_ref().map(|pipe| pipe.height).or(kept.map(|size| size.1)),
         container: spec.container.clone(),
-        video_codec: video.as_ref().map(|pipe| pipe.out.codec.clone()),
-        audio_codec: audio.as_ref().map(|pipe| pipe.out.codec.clone()),
+        video_codec: codec_of(video_index),
+        audio_codec: codec_of(audio_index),
     })
 }
 
@@ -341,6 +385,148 @@ impl Out {
 
 fn open_encoder(name: &str) -> JobResult<ff::Codec> {
     ff::encoder::find_by_name(name).ok_or_else(|| JobError::NotAvailable(format!("this build has no {name} encoder")))
+}
+
+/// The codecs that a web container holds and browsers play in it.
+fn holds(container: &str, id: codec::Id) -> bool {
+    use codec::Id;
+    match container {
+        "mp4" => matches!(
+            id,
+            Id::H264 | Id::HEVC | Id::AV1 | Id::VP9 | Id::AAC | Id::MP3 | Id::OPUS | Id::FLAC | Id::AC3 | Id::EAC3
+        ),
+        "webm" => matches!(id, Id::VP8 | Id::VP9 | Id::AV1 | Id::OPUS | Id::VORBIS),
+        _ => false,
+    }
+}
+
+/// A stream that goes into the output as it is coded, its packets given the output's times.
+struct CopyPipe {
+    out: Out,
+    id: codec::Id,
+    /// The picture's size, shown upright.
+    size: Option<(u32, u32)>,
+    /// How many bytes say the length of a part of an HEVC packet; none where start codes part them.
+    length_size: Option<usize>,
+    /// The packets have the decoder's parameters too, or may have.
+    has_parameters: bool,
+    last_dts: Option<i64>,
+}
+
+impl CopyPipe {
+    fn new(input: &Input, index: usize, trim: &Trim, octx: &mut Output, container: &str) -> JobResult<CopyPipe> {
+        let mut out = Out::new(input, index, trim)?;
+        let gone = || JobError::Internal("a stream disappeared".to_string());
+        let stream = input.stream(index).ok_or_else(gone)?;
+        let given = stream.parameters();
+        let id = given.id();
+        let unsupported =
+            || JobError::Unsupported("the output's container does not hold a stream as it is".to_string());
+        if !holds(container, id) {
+            return Err(unsupported());
+        }
+        let context = codec::context::Context::from_parameters(given.clone())
+            .map_err(|err| JobError::BadInput(format!("a stream's parameters: {err}")))?;
+        let private = context.extradata().unwrap_or_default();
+        let length_size = private
+            .get(21)
+            .filter(|_| private[0] == 1)
+            .map(|byte| usize::from(byte & 3) + 1);
+        let size = if given.medium() == media::Type::Video {
+            let video = context
+                .decoder()
+                .video()
+                .map_err(|err| JobError::BadInput(format!("a stream's parameters: {err}")))?;
+            let turned = matches!(av::stream_rotation(input, index), 90 | 270);
+            let (width, height) = (video.width(), video.height());
+            Some(if turned { (height, width) } else { (width, height) })
+        } else {
+            None
+        };
+        // the names that these containers give a codec are the output's own; those of the others it refuses
+        let from = input.format();
+        let is_named = from.name().contains("matroska") || (from.name().contains("mp4") && container == "mp4");
+        let parameters = if is_named {
+            given
+        } else {
+            unnamed(&given).ok_or_else(unsupported)?
+        };
+        let time_base = stream.time_base();
+        let frame_rate = stream.avg_frame_rate();
+        let mut stream = octx
+            .add_stream(encoder::find(codec::Id::None))
+            .map_err(|err| JobError::Internal(format!("the muxer's stream: {err}")))?;
+        stream.set_parameters(parameters);
+        stream.set_time_base(time_base);
+        if size.is_some() {
+            stream.set_avg_frame_rate(frame_rate);
+        }
+        out.stream = stream.index();
+        out.encoder_time_base = time_base;
+        out.codec = id.name().to_string();
+        Ok(CopyPipe {
+            out,
+            id,
+            size,
+            length_size,
+            has_parameters: length_size.is_none(),
+            last_dts: None,
+        })
+    }
+
+    /// Whether its parameters are in the output's index alone.
+    fn is_hvc1(&self) -> bool {
+        self.id == codec::Id::HEVC && !self.has_parameters
+    }
+
+    fn packet(&mut self, job: &mut Job, mut packet: Packet, octx: &mut Output, total_ms: Option<u64>) -> JobResult<()> {
+        let Some(data) = packet.data().filter(|data| !data.is_empty()) else {
+            return Ok(());
+        };
+        if let (codec::Id::HEVC, Some(size), false) = (self.id, self.length_size, self.has_parameters) {
+            self.has_parameters = has_parameters(data, size);
+        }
+        self.out.seen(job, packet.pts().or(packet.dts()), total_ms);
+        let earlier = |ts: Option<i64>| ts.map(|ts| ts.saturating_sub(self.out.start));
+        packet.set_pts(earlier(packet.pts()));
+        packet.set_dts(earlier(packet.dts()));
+        packet.rescale_ts(self.out.time_base, self.out.stream_time_base);
+        if packet.pts().is_none() {
+            packet.set_pts(packet.dts());
+        }
+        // each is decoded after the one before, also where rounding or a damaged file has it otherwise
+        if let (Some(dts), Some(last)) = (packet.dts(), self.last_dts) {
+            if dts <= last {
+                packet.set_dts(Some(last + 1));
+                packet.set_pts(packet.pts().map(|pts| pts.max(last + 1)));
+            }
+        }
+        self.last_dts = packet.dts().or(self.last_dts);
+        if let Some(pts) = packet.pts() {
+            let end = av::ms(pts.saturating_add(packet.duration()), self.out.stream_time_base);
+            self.out.end_ms = self.out.end_ms.max(Some(end));
+        }
+        self.out.frames += 1;
+        packet.set_stream(self.out.stream);
+        packet.set_position(-1);
+        packet
+            .write_interleaved(octx)
+            .map_err(|err| job.ff(JobError::Unsupported, "the muxer", err))
+    }
+}
+
+/// Whether a packet of HEVC has a set of the decoder's parameters among its parts.
+fn has_parameters(data: &[u8], length_size: usize) -> bool {
+    let mut rest = data;
+    while rest.len() > length_size {
+        let (length, part) = rest.split_at(length_size);
+        let length = length.iter().fold(0usize, |sum, byte| sum << 8 | usize::from(*byte));
+        if matches!(part[0] >> 1 & 0x3f, 32..=34) {
+            return true;
+        }
+        rest = part.get(length..).unwrap_or_default();
+    }
+    false
 }
 
 struct VideoPipe {

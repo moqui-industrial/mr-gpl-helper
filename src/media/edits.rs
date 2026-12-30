@@ -15,7 +15,7 @@
 //! trimmed in a phone still has all that was cut away, marked as not shown; FFmpeg hands those packets on with a mark that a
 //! program cannot read through its safe interface, so what is shown is read here from the file itself.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 /// What an edit list shows of a track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +85,39 @@ pub fn shown(file: &mut (impl Read + Seek), len: u64) -> io::Result<Vec<Shown>> 
         }
     }
     Ok(all)
+}
+
+/// Names the HEVC of an MP4 `hvc1`, which says that its parameters are in the index alone, where FFmpeg's muxer calls it
+/// `hev1`: players of Apple take nothing else. Only for a file whose packets have none of them.
+///
+/// # Errors
+///
+/// The file cannot be read or written.
+pub fn name_hvc1(file: &mut (impl Read + Write + Seek), len: u64) -> io::Result<()> {
+    let Some(moov) = first(file, 0..len, b"moov")? else {
+        return Ok(());
+    };
+    for (kind, track) in boxes(file, moov)? {
+        if &kind != b"trak" {
+            continue;
+        }
+        let mut within = Some(track);
+        for part in [b"mdia", b"minf", b"stbl", b"stsd"] {
+            within = match within {
+                Some(range) => first(file, range, part)?,
+                None => None,
+            };
+        }
+        // the first entry, after the version and the count, its kind after its size
+        let Some(at) = within.map(|table| table.start + 12) else {
+            continue;
+        };
+        if number(file, at, 4)? == u64::from(u32::from_be_bytes(*b"hev1")) {
+            file.seek(SeekFrom::Start(at))?;
+            file.write_all(b"hvc1")?;
+        }
+    }
+    file.flush()
 }
 
 /// The list at `at`: empty edits, by which a track begins later, and pieces. None where it shows no piece.

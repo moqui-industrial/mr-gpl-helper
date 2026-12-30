@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use moqui_media::proto::{
     self, AdminPreset, ClientHello, Command, ErrorCode, FrameAt, FromHelper, ImageFormat, JobDirs, Pcm, Preset, Probe,
-    Strip, Thumbnail, Transcode, TranscodeParams, Waveform, WebFormat, Window, Windowed,
+    Strip, Subtitles, Thumbnail, Transcode, TranscodeParams, Waveform, WebFormat, Window, Windowed,
 };
 use mr_gpl_helper::media::{run, Exit, Options};
 
@@ -80,6 +80,7 @@ impl Dirs {
             "truncated.mp4",
             "offset.webm",
             "late.webm",
+            "subtitled.mkv",
         ] {
             fs::copy(fixture(name), dirs.input.join(name)).unwrap();
         }
@@ -2834,4 +2835,92 @@ fn a_cancelled_copy_leaves_nothing() {
     helper.raw(&proto::Request::new(job, Command::Cancel).encode().unwrap());
     assert_eq!(helper.error_code(job), ErrorCode::Cancelled);
     assert!(dirs.work_files().is_empty());
+}
+
+// ---- What a player needs of a film ----
+
+/// A probe names each stream as a browser is asked for it, and says whose words a track has; the text subtitles come out in
+/// one file, each line with its stream; and a film's streams go as they are into a container that browsers play.
+#[test]
+fn a_film_is_made_ready_for_a_player() {
+    let dirs = Dirs::new();
+    let (mut helper, hello) = Helper::ready();
+    assert!(hello.has_subtitles());
+    let info = helper.probed(&dirs, &dirs.input("subtitled.mkv"));
+    let video = stream(&info, proto::StreamKind::Video);
+    let audio = stream(&info, proto::StreamKind::Audio);
+    assert!(video
+        .codec_string
+        .as_deref()
+        .is_some_and(|codec| codec.starts_with("avc1.")));
+    assert_eq!(audio.codec_string.as_deref(), Some("mp4a.40.2"));
+    let words = stream(&info, proto::StreamKind::Subtitle);
+    assert_eq!(
+        (words.language.as_deref(), words.title.as_deref()),
+        (Some("eng"), Some("Whole"))
+    );
+
+    let job = helper.send(Command::Subtitles(Subtitles {
+        dirs: dirs.job(),
+        input: dirs.input("subtitled.mkv"),
+        output: dirs.output("subtitles"),
+    }));
+    let answer = helper.answer(job);
+    let FromHelper::Encoded(made) = answer else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(made.container, "subtitles");
+    let lines = fs::read_to_string(&made.output).unwrap();
+    let cues: Vec<proto::SubtitleCue> = lines.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let said: Vec<_> = cues
+        .iter()
+        .map(|cue| (cue.stream, cue.start_ms, cue.end_ms, cue.text.as_str()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (words.index, 200, 2200, "<i>Good morning</i>\nBob"),
+            (words.index + 1, 200, 2200, "<i>Guten Morgen</i>\nBob")
+        ]
+    );
+
+    let keep = |keep_audio, web_format| TranscodeParams {
+        keep_video: true,
+        keep_audio,
+        web_format: Some(web_format),
+        ..TranscodeParams::default()
+    };
+    let made = helper.encoded(
+        &dirs,
+        "subtitled.mkv",
+        Preset::WebVideo,
+        keep(true, proto::WebFormat::Mp4),
+        "kept.mp4",
+    );
+    let codecs = |made: &proto::Encoded| (made.video_codec.clone().unwrap(), made.audio_codec.clone().unwrap());
+    assert_eq!(
+        (made.container.as_str(), codecs(&made)),
+        ("mp4", ("h264".to_string(), "aac".to_string()))
+    );
+    let copy = helper.probed(&dirs, &made.output);
+    assert_eq!(stream(&copy, proto::StreamKind::Video).codec_string, video.codec_string);
+    // that of the picture and the sound; the subtitles go on after them
+    assert!((950..1200).contains(&copy.duration_ms.unwrap()));
+    let made = helper.encoded(
+        &dirs,
+        "subtitled.mkv",
+        Preset::WebVideo,
+        keep(false, proto::WebFormat::Mp4),
+        "sound.mp4",
+    );
+    assert_eq!(codecs(&made).0, "h264");
+    let refused = helper.transcode(
+        &dirs,
+        "subtitled.mkv",
+        Preset::WebVideo,
+        keep(true, proto::WebFormat::Webm),
+        "no.webm",
+    );
+    assert!(matches!(refused, FromHelper::Error(error) if error.code == ErrorCode::Unsupported));
+    assert_eq!(dirs.work_files(), ["kept.mp4", "sound.mp4", "subtitles"]);
 }

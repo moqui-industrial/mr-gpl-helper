@@ -398,6 +398,17 @@ impl OutputFile {
         }
     }
 
+    /// The finished file, to correct what its writer could not be told, before it is renamed into place.
+    pub fn corrected(&self, correct: impl FnOnce(&mut File) -> io::Result<()>) -> JobResult<()> {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .open(&self.temp)
+            .and_then(|mut file| correct(&mut file))
+            .map_err(|err| JobError::Internal(format!("an output was not corrected: {}", err.kind())))
+    }
+
     /// The finished file renamed into place; its size.
     pub fn commit(mut self) -> JobResult<u64> {
         if let Some(writer) = self.file.take() {

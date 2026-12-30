@@ -129,14 +129,19 @@ fn renamed(stream: &Copied) -> Option<codec::Parameters> {
     if stream.says_more {
         return None;
     }
-    let context = codec::context::Context::from_parameters(stream.parameters.clone()).ok()?;
+    unnamed(&stream.parameters)
+}
+
+/// [`renamed`] of any stream of picture or sound: what it has beside its size and private data is not in it.
+pub(super) fn unnamed(given: &codec::Parameters) -> Option<codec::Parameters> {
+    let context = codec::context::Context::from_parameters(given.clone()).ok()?;
     let private = context.extradata().map(<[u8]>::to_vec);
     let mut parameters = codec::Parameters::new();
-    parameters.set_medium(stream.parameters.medium());
-    parameters.set_id(stream.parameters.id());
+    parameters.set_medium(given.medium());
+    parameters.set_id(given.id());
     let mut plain = codec::context::Context::from_parameters(parameters).ok()?;
     plain.set_extradata(private);
-    if stream.is_video() {
+    if given.medium() == media::Type::Video {
         let from = context.decoder().video().ok()?;
         let mut to = plain.encoder().video().ok()?;
         to.set_width(from.width());

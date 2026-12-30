@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 
 use ff::format::context::Input;
+use ff::format::stream::Disposition;
 use ff::{codec, format, media, Rational};
 use ffmpeg_next as ff;
 use moqui_media::proto::{
@@ -26,6 +27,7 @@ use moqui_media::proto::{
 };
 
 use super::av;
+use super::codecs::{codec_string, Picture};
 use super::files::JobFiles;
 use super::job::{checked, clean, Job, JobResult};
 
@@ -79,6 +81,7 @@ pub fn info(input: &Input) -> MediaInfo {
 fn stream_info(input: &Input, stream: &format::stream::Stream) -> StreamInfo {
     let parameters = stream.parameters();
     let medium = parameters.medium();
+    let disposition = stream.disposition();
     let kind = match medium {
         media::Type::Video => StreamKind::Video,
         media::Type::Audio => StreamKind::Audio,
@@ -97,26 +100,45 @@ fn stream_info(input: &Input, stream: &format::stream::Stream) -> StreamInfo {
             .get("language")
             .map(|language| clean(language, MAX_NAME))
             .filter(|language| !language.is_empty() && language != "und"),
+        title: stream
+            .metadata()
+            .get("title")
+            .map(|title| clean(title, MAX_NAME))
+            .filter(|title| !title.is_empty()),
+        is_default: disposition.contains(Disposition::DEFAULT),
+        is_forced: disposition.contains(Disposition::FORCED),
+        is_hearing_impaired: disposition.intersects(Disposition::HEARING_IMPAIRED | Disposition::CAPTIONS),
         ..StreamInfo::default()
     };
+    let id = parameters.id();
     // Sizes, rates and channels through a decoder context made from the parameters (not opened): ffmpeg-next has no
     // getters on the parameters themselves.
     if let Ok(context) = codec::context::Context::from_parameters(parameters) {
+        let private = context.extradata().unwrap_or_default().to_vec();
         match medium {
             media::Type::Video => {
+                let mut picture = None;
                 if let Ok(video) = context.decoder().video() {
+                    picture = Some(Picture {
+                        width: video.width(),
+                        height: video.height(),
+                        rate: stream.avg_frame_rate(),
+                        pixel: video.format(),
+                    });
                     info.width = Some(video.width()).filter(|side| *side > 0 && *side <= 65_535);
                     info.height = Some(video.height()).filter(|side| *side > 0 && *side <= 65_535);
                 }
                 let rotation = av::stream_rotation(input, stream.index());
                 info.rotation = (rotation != 0).then_some(rotation);
                 info.frame_rate = frame_rate(stream.avg_frame_rate()).or_else(|| frame_rate(stream.rate()));
+                info.codec_string = codec_string(id, &private, picture);
             }
             media::Type::Audio => {
                 if let Ok(audio) = context.decoder().audio() {
                     info.sample_rate = Some(audio.rate()).filter(|rate| *rate > 0 && *rate <= 768_000);
                     info.channels = Some(u32::from(audio.channels())).filter(|count| *count > 0 && *count <= 64);
                 }
+                info.codec_string = codec_string(id, &private, None);
             }
             _ => {}
         }

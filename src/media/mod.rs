@@ -31,10 +31,12 @@
 //! Modules: [`session`] (the loop and the job thread), [`files`], [`av`] (FFmpeg: inputs, decoders, filter chains,
 //! what the build has), [`probe`], [`picture`] (thumbnails and posters), [`transcode`], [`compose`] (a recording in one video), [`audio`] (PCM and waveforms),
 //! [`presets`], [`sandbox`], [`window`] (inputs in windows), [`strip`] (a copy without metadata), [`scrub`] and [`sound`] (what
-//! is said inside a coded picture and among sound) and [`edits`] (what of a trimmed film is shown).
+//! is said inside a coded picture and among sound), [`edits`] (what of a trimmed film is shown), [`subtitles`] (those inside a film)
+//! and [`codecs`] (how a browser is asked for a stream).
 
 pub mod audio;
 pub mod av;
+pub mod codecs;
 pub mod compose;
 pub mod edits;
 pub mod files;
@@ -47,6 +49,7 @@ pub mod scrub;
 mod session;
 pub mod sound;
 pub mod strip;
+pub mod subtitles;
 pub mod transcode;
 pub mod window;
 

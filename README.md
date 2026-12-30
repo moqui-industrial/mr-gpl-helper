@@ -150,7 +150,8 @@ seccomp filter, core dumps, the memory limit).
   once mr-moqui answers `window`: 64 KiB somewhere new, up to 1 MiB where it reads on, the last four kept. So a probe of a
   long film reads its index and first frames alone. A part mr-moqui does not have fails the job, and a `cancel` ends the wait.
 - `probe`: container, duration, bit rate; each stream's codec, size, rotation (from the display matrix), frame rate,
-  sample rate, channels, bit rate, duration and language; tags (the container's, then those of the audio stream of a file
+  sample rate, channels, bit rate, duration, language, title, what it is for (the default, forced, for the hard of hearing), and its
+  codec as a browser is asked for it (`avc1.640028`; `src/media/codecs.rs`); tags (the container's, then those of the audio stream of a file
   with no video, where Ogg and Opus keep them), chapters, and whether there is cover art.
 - `thumbnail`: a JPEG or PNG of the frame at a time, or of the best of the first milliseconds (the keyframes and six frames
   across the window, scored by the variance of their brightness), turned upright and fitted into the box. WebP is
@@ -162,7 +163,10 @@ seccomp filter, core dumps, the memory limit).
   `h264` build), `web-audio` (MP3; M4A with `mp4`), `voice-ogg` (Ogg Opus, mono, loudness made even), `phone-wav`
   (16-bit PCM WAV, mono, at the rate asked, 8 kHz by default, loudness made even), `poster` (a JPEG frame up to 1920),
   and the admin's presets from the hello (`src/media/presets.rs` has the table). Size, bit rates and a trim are
-  parameters.
+  parameters. `web-video` keeps the picture (`keep_video`) or the sound (`keep_audio`) as it is coded, where MP4 (H.264, HEVC, AV1, VP9; AAC,
+  MP3, Opus, FLAC, AC-3) or WebM (VP8, VP9, AV1; Opus, Vorbis) holds it, else it is `unsupported` (protocol 5): so a film that lacks
+  only another container or sound takes the time of reading it. HEVC is named `hvc1`, as players of Apple want it, unless its
+  packets have the decoder's parameters too.
 - `pcm`: 16 kHz mono signed 16-bit little-endian, no header. `waveform`: as many peaks (0 to 255) as asked.
 - `strip` (protocol 4, `src/media/strip.rs`): a video or sound file copied without its metadata: the streams as they are, into MP4,
   M4A, WebM, Matroska, Ogg, WAV or MP3. Of what the file says only its turn, color, languages and the times of its chapters go
@@ -170,6 +174,9 @@ seccomp filter, core dumps, the memory limit).
   camera wrote inside the picture's own data is overwritten (`src/media/scrub.rs`, by a list of what is kept). Sound is held to
   its codec's frames, so that tags between them stay behind, and a frame that was cut off with them (`src/media/sound.rs`). What a trimmed film does not show stays hidden, or is
   left out (`src/media/edits.rs`). A codec that is not looked into is `unsupported`. The copy is read again to its end before the job answers.
+- `subtitles` (protocol 5, `src/media/subtitles.rs`): the subtitles inside a film that are text (SubRip, WebVTT, ASS, those of MP4), all
+  tracks in one file, a JSON line for each with its stream, its times and its text as SubRip has it. No decoder is needed. Those that
+  are pictures are passed over.
 - `compose`: a call recording laid out into one video (`web-video`) or its sound alone (`web-audio`): each period's
   cameras in a grid, or a screen share large with the cameras in a strip, the server's name PNG under each picture and
   the person's card PNG wherever they have no picture, never made-up frames; each frame placed at its segment's

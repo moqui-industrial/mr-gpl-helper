@@ -51,6 +51,9 @@ pub struct Spec {
     pub video: Option<VideoSpec>,
     pub audio: Option<AudioSpec>,
     pub muxer_options: Vec<(String, String)>,
+    /// The picture and the sound are copied as they are coded, and their specs say no more than that they are wanted.
+    pub keep_video: bool,
+    pub keep_audio: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -132,6 +135,9 @@ fn need(context: &Context, encoder: &str) -> JobResult<()> {
 
 /// The spec of a preset with its parameters. `poster` is not made here.
 pub fn spec(preset: &Preset, params: &TranscodeParams, context: &Context) -> JobResult<Spec> {
+    if params.keep_video || params.keep_audio {
+        return kept_spec(preset, params, context);
+    }
     let mp4 = params.web_format == Some(WebFormat::Mp4);
     let video_box = |w: u32, h: u32| -> (u32, u32, bool) {
         match (params.max_width, params.max_height) {
@@ -179,6 +185,8 @@ pub fn spec(preset: &Preset, params: &TranscodeParams, context: &Context) -> Job
                     filter: None,
                 }),
                 muxer_options: Vec::new(),
+                keep_video: false,
+                keep_audio: false,
             }
         }
         Preset::WebVideo => {
@@ -205,6 +213,8 @@ pub fn spec(preset: &Preset, params: &TranscodeParams, context: &Context) -> Job
                 }),
                 audio: Some(opus(params, false, 96_000, false)),
                 muxer_options: Vec::new(),
+                keep_video: false,
+                keep_audio: false,
             }
         }
         Preset::WebAudio if mp4 => {
@@ -223,6 +233,8 @@ pub fn spec(preset: &Preset, params: &TranscodeParams, context: &Context) -> Job
                     filter: None,
                 }),
                 muxer_options: Vec::new(),
+                keep_video: false,
+                keep_audio: false,
             }
         }
         Preset::WebAudio => {
@@ -246,6 +258,8 @@ pub fn spec(preset: &Preset, params: &TranscodeParams, context: &Context) -> Job
                     filter: None,
                 }),
                 muxer_options: Vec::new(),
+                keep_video: false,
+                keep_audio: false,
             }
         }
         Preset::VoiceOgg => {
@@ -256,6 +270,8 @@ pub fn spec(preset: &Preset, params: &TranscodeParams, context: &Context) -> Job
                 video: None,
                 audio: Some(opus(params, true, 32_000, true)),
                 muxer_options: Vec::new(),
+                keep_video: false,
+                keep_audio: false,
             }
         }
         Preset::PhoneWav => {
@@ -274,6 +290,8 @@ pub fn spec(preset: &Preset, params: &TranscodeParams, context: &Context) -> Job
                     filter: None,
                 }),
                 muxer_options: Vec::new(),
+                keep_video: false,
+                keep_audio: false,
             }
         }
         Preset::Poster => return Err(JobError::Internal("a poster is a picture, not a transcode".to_string())),
@@ -286,6 +304,58 @@ pub fn spec(preset: &Preset, params: &TranscodeParams, context: &Context) -> Job
             admin_spec(admin, params)
         }
     })
+}
+
+/// `web-video` with its picture or its sound as they are: what is coded again is as in the preset, its sound Opus where
+/// this build has no AAC, which MP4 takes too.
+fn kept_spec(preset: &Preset, params: &TranscodeParams, context: &Context) -> JobResult<Spec> {
+    if *preset != Preset::WebVideo || params.start_ms.is_some() || params.end_ms.is_some() {
+        return Err(JobError::Unsupported(
+            "only a whole web-video keeps its streams".to_string(),
+        ));
+    }
+    let anew = TranscodeParams {
+        keep_video: false,
+        keep_audio: false,
+        ..params.clone()
+    };
+    let mp4 = params.web_format == Some(WebFormat::Mp4);
+    let mut kept = if params.keep_video {
+        need(context, "libopus")?;
+        let audio = if mp4 && context.caps.encodes("aac") {
+            AudioSpec {
+                encoder: "aac".to_string(),
+                bit_rate: Some(kbps(params.audio_kbps).unwrap_or(160_000)),
+                ..opus(params, false, 0, false)
+            }
+        } else {
+            opus(params, false, 128_000, false)
+        };
+        let container = if mp4 { "mp4" } else { "webm" };
+        Spec {
+            muxer: container.to_string(),
+            container: container.to_string(),
+            video: Some(VideoSpec {
+                encoder: String::new(),
+                pixel: None,
+                options: Vec::new(),
+                bit_rate: None,
+                max_width: 0,
+                max_height: 0,
+                box_turns: false,
+                filter: None,
+            }),
+            audio: Some(audio),
+            muxer_options: Vec::new(),
+            keep_video: false,
+            keep_audio: false,
+        }
+    } else {
+        spec(preset, &anew, context)?
+    };
+    kept.keep_video = params.keep_video;
+    kept.keep_audio = params.keep_audio;
+    Ok(kept)
 }
 
 fn opus(params: &TranscodeParams, mono: bool, default_bps: usize, voice: bool) -> AudioSpec {
@@ -352,6 +422,8 @@ fn admin_spec(admin: &AdminPreset, params: &TranscodeParams) -> Spec {
         video,
         audio,
         muxer_options,
+        keep_video: false,
+        keep_audio: false,
     }
 }
 
