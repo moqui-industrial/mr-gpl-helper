@@ -12,7 +12,7 @@
  */
 
 //! `moqui-gpl-helper media`: FFmpeg for mr-moqui, through the media helper protocol (mr-moqui's
-//! docs/interfaces/Media-Helper.md, plans/Media.md §2.2). One job at a time: probe a file, make a thumbnail, transcode
+//! docs/interfaces/Media-Helper.md, plans/Media.md §2.2). One job at a time: probe a file, make a thumbnail, give the frames of a film, transcode
 //! by a preset, compose a call recording, decode to PCM, measure a waveform, copy a file without its metadata.
 //!
 //! - **Files.** A job names absolute paths inside the directories it declares. The helper checks each file itself
@@ -29,7 +29,7 @@
 //!   request carries an FFmpeg option or a filter.
 //!
 //! Modules: [`session`] (the loop and the job thread), [`files`], [`av`] (FFmpeg: inputs, decoders, filter chains,
-//! what the build has), [`probe`], [`picture`] (thumbnails and posters), [`transcode`], [`compose`] (a recording in one video), [`audio`] (PCM and waveforms),
+//! what the build has), [`probe`], [`picture`] (thumbnails and posters), [`looks`] (many frames for a model), [`transcode`], [`compose`] (a recording in one video), [`audio`] (PCM and waveforms),
 //! [`presets`], [`sandbox`], [`window`] (inputs in windows), [`strip`] (a copy without metadata), [`scrub`] and [`sound`] (what
 //! is said inside a coded picture and among sound), [`edits`] (what of a trimmed film is shown), [`subtitles`] (those inside a film)
 //! and [`codecs`] (how a browser is asked for a stream).
@@ -42,6 +42,7 @@ pub mod edits;
 pub mod files;
 mod frames;
 mod job;
+pub mod looks;
 pub mod picture;
 pub mod presets;
 pub mod probe;

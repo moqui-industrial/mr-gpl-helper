@@ -188,7 +188,7 @@ pub fn grab(
 }
 
 /// A frame's time from the stream's start, in milliseconds.
-fn frame_ms(frame: &frame::Video, time_base: Rational, start: i64) -> u64 {
+pub fn frame_ms(frame: &frame::Video, time_base: Rational, start: i64) -> u64 {
     frame
         .timestamp()
         .or(frame.pts())
@@ -319,7 +319,7 @@ pub fn spread(values: &[f64]) -> f64 {
 }
 
 /// A frame turned and fitted into the box, as a JPEG or a PNG; its size.
-fn render(
+pub fn render(
     decoder: &decoder::Video,
     time_base: Rational,
     frame: &frame::Video,

@@ -32,8 +32,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use moqui_media::proto::{
-    self, AdminPreset, ClientHello, Command, ErrorCode, FrameAt, FromHelper, ImageFormat, JobDirs, Pcm, Preset, Probe,
-    Strip, Subtitles, Thumbnail, Transcode, TranscodeParams, Waveform, WebFormat, Window, Windowed,
+    self, AdminPreset, ClientHello, Command, ErrorCode, FrameAt, Frames, FromHelper, ImageFormat, JobDirs, Pcm, Preset,
+    Probe, Strip, Subtitles, Thumbnail, Transcode, TranscodeParams, Waveform, WebFormat, Window, Windowed,
 };
 use mr_gpl_helper::media::{run, Exit, Options};
 
@@ -1032,6 +1032,7 @@ fn pcm_is_16khz_mono_s16le() {
         dirs: dirs.job(),
         input: dirs.input("clip.mp4"),
         output: dirs.output("speech.pcm"),
+        ..Pcm::default()
     }));
     match helper.answer(job) {
         FromHelper::Encoded(made) => {
@@ -1052,6 +1053,99 @@ fn pcm_is_16khz_mono_s16le() {
 }
 
 // ---- One job at a time, cancel ----
+
+/// The sound from a second into a file on, to its end or for a part of a second.
+#[test]
+fn pcm_of_a_part_is_that_part() {
+    let dirs = Dirs::new();
+    let (mut helper, _) = Helper::ready();
+    let mut sound = |start_ms, end_ms| {
+        let job = helper.send(Command::Pcm(Pcm {
+            dirs: dirs.job(),
+            input: dirs.input("tone.wav"),
+            output: dirs.output("part.pcm"),
+            start_ms,
+            end_ms,
+        }));
+        let FromHelper::Encoded(made) = helper.answer(job) else {
+            panic!("no sound")
+        };
+        (made.duration_ms.unwrap(), fs::read(dirs.output("part.pcm")).unwrap())
+    };
+    let (whole_ms, whole) = sound(None, None);
+    let (ms, part) = sound(Some(250), Some(500));
+    assert_eq!((ms, part.len()), (250, 8000));
+    // the same samples but for the resampler's edges, tone.wav being 16 kHz already or near it
+    let middle = |bytes: &[u8]| {
+        bytes
+            .chunks(2)
+            .map(|b| i64::from(i16::from_le_bytes([b[0], b[1]])))
+            .collect::<Vec<_>>()
+    };
+    let (whole, part) = (middle(&whole), middle(&part));
+    let off = (400..3600).map(|n| (whole[4000 + n] - part[n]).abs()).max().unwrap();
+    assert!(off < 1500, "{off}");
+    assert_eq!(sound(Some(whole_ms - 100), None).0, 100);
+}
+
+fn frames(dirs: &Dirs, input: &str, times_ms: &[u64], count: u32) -> Command {
+    Command::Frames(Frames {
+        dirs: dirs.job(),
+        input: dirs.input(input),
+        times_ms: times_ms.to_vec(),
+        count,
+        max_width: 64,
+        max_height: 64,
+        output: dirs.output("frames"),
+        ..Frames::default()
+    })
+}
+
+/// The pictures a helper made of the frames asked, each of them read apart, and their times.
+fn looks(helper: &mut Helper, dirs: &Dirs, command: Command) -> Vec<(u64, u32, u32)> {
+    let job = helper.send(command);
+    let FromHelper::Framed(made) = helper.answer(job) else {
+        panic!("no frames")
+    };
+    let all = fs::read(&made.output).unwrap();
+    let mut at = 0;
+    let looks = made.frames.iter().map(|frame| {
+        let end = at + usize::try_from(frame.bytes).unwrap();
+        let one = dirs.output("one.jpg");
+        fs::write(&one, &all[at..end]).unwrap();
+        assert_eq!(jpeg_size(&one), (frame.width, frame.height));
+        at = end;
+        (frame.at_ms, frame.width, frame.height)
+    });
+    let looks = looks.collect();
+    assert_eq!(at, all.len(), "nothing beside the pictures");
+    looks
+}
+
+#[test]
+fn frames_are_small_pictures_at_their_times() {
+    let dirs = Dirs::new();
+    let (mut helper, _) = Helper::ready();
+    for name in ["clip.mp4", "clip.webm"] {
+        let even = looks(&mut helper, &dirs, frames(&dirs, name, &[], 4));
+        assert_eq!(even.len(), 4, "{name}: {even:?}");
+        assert!(even.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(even.iter().all(|(_, w, h)| *w <= 64 && *h <= 64 && *w.max(h) == 64));
+        // the frame shown at a time is not after it, and is the thumbnail's or the one before
+        let times: Vec<u64> = even.iter().map(|look| look.0).collect();
+        assert_eq!(looks(&mut helper, &dirs, frames(&dirs, name, &times, 0)), even);
+        // two times of one frame, and one past the end
+        let few = looks(&mut helper, &dirs, frames(&dirs, name, &[0, 1, 3_600_000], 0));
+        assert_eq!((few.len(), few[0].0), (2, 0), "{name}: {few:?}");
+    }
+    // as it is shown
+    let turned = looks(&mut helper, &dirs, frames(&dirs, "rotated.mp4", &[0], 0));
+    assert!(turned[0].1 < turned[0].2, "{turned:?}");
+    // a sound has none
+    let job = helper.send(frames(&dirs, "tone.wav", &[], 4));
+    assert_eq!(helper.error_code(job), ErrorCode::BadInput);
+    assert_eq!(dirs.work_files(), ["frames", "one.jpg"]);
+}
 
 /// A helper whose transcodes wait after their first packet until cancelled (feature `fake`), so a second job and a
 /// cancel surely meet a running one.

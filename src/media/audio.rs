@@ -13,7 +13,7 @@
 
 //! `pcm` and `waveform`: a file's sound decoded and resampled to mono by a filter chain (`aresample`, `aformat`).
 //!
-//! - `pcm`: [`PCM_RATE`] mono signed 16-bit little-endian with no header, written raw.
+//! - `pcm`: [`PCM_RATE`] mono signed 16-bit little-endian with no header, written raw; of a part, when the job names one.
 //! - `waveform`: the sound at [`WAVEFORM_RATE`] in bins of [`BIN_SAMPLES`] samples (10 ms), each its largest
 //!   absolute sample; then as many peaks as asked, each the largest of its share of the bins (or, for a file shorter
 //!   than the peaks asked, the bin it falls in), 0 to 255 of full scale. The bins are halved (pairs merged) past
@@ -39,7 +39,8 @@ pub fn pcm(job: &mut Job, files: &JobFiles, request: &Pcm) -> JobResult<Encoded>
     let mut output = files.create_output(&request.output, job.id)?;
     let mut samples = 0u64;
     let spec = format!("aresample={PCM_RATE},aformat=sample_fmts=s16:channel_layouts=mono");
-    decode_audio(job, files, &request.input, &spec, |frame| {
+    let part = (request.start_ms.unwrap_or(0), request.end_ms);
+    decode_audio(job, files, &request.input, part, &spec, |frame| {
         let count = frame.samples();
         let bytes = frame
             .data(0)
@@ -68,7 +69,7 @@ pub fn pcm(job: &mut Job, files: &JobFiles, request: &Pcm) -> JobResult<Encoded>
 pub fn waveform(job: &mut Job, files: &JobFiles, request: &Waveform) -> JobResult<Peaks> {
     let mut bins = Bins::default();
     let spec = format!("aresample={WAVEFORM_RATE},aformat=sample_fmts=flt:channel_layouts=mono");
-    decode_audio(job, files, &request.input, &spec, |frame| {
+    decode_audio(job, files, &request.input, (0, None), &spec, |frame| {
         let count = frame.samples();
         let data = frame.data(0);
         for sample in data.get(..count * 4).unwrap_or_default().as_chunks::<4>().0 {
@@ -147,8 +148,16 @@ pub fn peaks(values: &[f32], count: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A file's best audio stream decoded through `spec` (a chain ending in `aformat`), its frames to `each`.
-fn decode_audio<F>(job: &mut Job, files: &JobFiles, path: &str, spec: &str, mut each: F) -> JobResult<()>
+/// The part of a file's best audio stream (from, and to where it is said, in ms) decoded through `spec` (a chain ending in
+/// `aformat`), its frames to `each`.
+fn decode_audio<F>(
+    job: &mut Job,
+    files: &JobFiles,
+    path: &str,
+    (from_ms, to_ms): (u64, Option<u64>),
+    spec: &str,
+    mut each: F,
+) -> JobResult<()>
 where
     F: FnMut(&frame::Audio) -> JobResult<()>,
 {
@@ -161,6 +170,21 @@ where
         .ok_or_else(|| JobError::Internal("a stream disappeared".to_string()))?;
     let total = av::duration_ms(&input);
     let mut decoder = av::audio_decoder(&input, index, job.threads())?;
+    let mut trim = String::new();
+    if from_ms > 0 || to_ms.is_some() {
+        let began = start as f64 * f64::from(time_base);
+        trim = format!("atrim=start={}", began + from_ms as f64 / 1000.0);
+        if let Some(to_ms) = to_ms {
+            trim += &format!(":end={}", began + to_ms as f64 / 1000.0);
+        }
+        trim.push(',');
+        if from_ms > 0 {
+            let at = (began * 1_000_000.0) as i64 + i64::try_from(from_ms.saturating_mul(1000)).unwrap_or(i64::MAX / 2);
+            // a file that cannot seek is read from its start
+            let _ = input.seek(at, ..at);
+        }
+    }
+    let spec = &(trim + spec);
     let mut chain = Chain::audio(&decoder, time_base, spec)
         .map_err(|err| JobError::Internal(format!("the sound's filters: {err}")))?;
     let layout = av::layout_of(decoder.channel_layout(), decoder.channels());

@@ -45,7 +45,7 @@ use super::files::JobFiles;
 use super::job::{clean, Job, JobError, JobResult};
 use super::presets::{self, Context};
 use super::window::WindowPort;
-use super::{audio, compose, picture, probe, sandbox, strip, subtitles, transcode, Exit, Options};
+use super::{audio, compose, looks, picture, probe, sandbox, strip, subtitles, transcode, Exit, Options};
 use crate::log::cut;
 use crate::{debug, error, info, warn};
 
@@ -264,7 +264,8 @@ impl Session {
             | Command::Waveform(_)
             | Command::Pcm(_)
             | Command::Strip(_)
-            | Command::Subtitles(_)) => self.start(job, command, context),
+            | Command::Subtitles(_)
+            | Command::Frames(_)) => self.start(job, command, context),
         }
     }
 
@@ -523,6 +524,7 @@ fn answer(job: &mut Job, command: &Command, files: &JobFiles, context: &Context)
         Command::Pcm(request) => FromHelper::Encoded(audio::pcm(job, files, request)?),
         Command::Strip(request) => FromHelper::Encoded(strip::run(job, files, request)?),
         Command::Subtitles(request) => FromHelper::Encoded(subtitles::run(job, files, request)?),
+        Command::Frames(request) => FromHelper::Framed(looks::run(job, files, request)?),
         _ => return Err(JobError::Unsupported("not a job this helper runs".to_string())),
     })
 }

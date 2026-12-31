@@ -169,7 +169,11 @@ seccomp filter, core dumps, the memory limit).
   MP3, Opus, FLAC, AC-3) or WebM (VP8, VP9, AV1; Opus, Vorbis) holds it, else it is `unsupported` (protocol 5): so a film that lacks
   only another container or sound takes the time of reading it. HEVC is named `hvc1`, as players of Apple want it, unless its
   packets have the decoder's parameters too.
-- `pcm`: 16 kHz mono signed 16-bit little-endian, no header. `waveform`: as many peaks (0 to 255) as asked.
+- `pcm`: 16 kHz mono signed 16-bit little-endian, no header, of the whole sound or of a part of it (protocol 6).
+  `waveform`: as many peaks (0 to 255) as asked.
+- `frames` (protocol 6, `src/media/looks.rs`): pictures of a film for a model that sees, at the times asked or evenly over a
+  part, as small JPEGs one after the other in one file. It reads forward, and seeks to the keyframe before a time only
+  where that is ahead; once a seek goes back, as in a film with one keyframe, it reads on without seeking.
 - `strip` (protocol 4, `src/media/strip.rs`): a video or sound file copied without its metadata: the streams as they are, into MP4,
   M4A, WebM, Matroska, Ogg, WAV or MP3. Of what the file says only its turn, color, languages and the times of its chapters go
   along, and of music the title, artist, album and track. Streams of data, subtitles, attachments and covers are left out, and what a
